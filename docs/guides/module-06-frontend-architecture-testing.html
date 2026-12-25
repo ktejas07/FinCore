@@ -1,0 +1,773 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Module 06 — React Architecture, Error Handling &amp; Testing | FinCore Guides</title>
+  <link rel="stylesheet" href="guide.css" />
+</head>
+<body>
+  <div class="guide-shell">
+    <aside class="toc">
+      <a href="index.html" class="toc-brand">
+        <div class="toc-mark">F</div>
+        <div><strong>FINCORE GUIDES</strong><span>Module 06 &bull; Frontend &amp; QA</span></div>
+      </a>
+      <a href="index.html" class="toc-home">&larr; All Module Guides</a>
+      <div class="toc-label">On This Page</div>
+      <a href="#overview">1. Executive Overview &amp; Philosophy</a>
+      <a href="#requirements">2. Requirement Gathering</a>
+      <a href="#architecture">3. HLD &amp; LLD Architecture</a>
+      <a href="#session-flow">4. Session &amp; Auth Flow in React</a>
+      <a href="#components">5. Component Design &amp; UI Patterns</a>
+      <a href="#error-contract">6. Unified Error Handling Contract</a>
+      <a href="#security">7. Frontend Security Deep Dive</a>
+      <a href="#testing">8. Testing Strategy &amp; Inventory</a>
+      <a href="#build-deploy">9. Performance, Build &amp; Deployment</a>
+      <a href="#interviews">10. 12 Senior Interview Q&amp;As</a>
+      <div class="toc-label">All Modules</div>
+      <a href="module-01-customer-registration-profile.html">01. Customer, Registration &amp; KYC</a>
+      <a href="module-02-auth-jwt-security.html">02. Auth, JWT, RBAC &amp; Security</a>
+      <a href="module-03-bank-accounts-kyc-freeze.html">03. Bank Accounts &amp; Freeze Engine</a>
+      <a href="module-04-beneficiary-management.html">04. Beneficiary Management</a>
+      <a href="module-05-otp-notification-service.html">05. OTP &amp; Real-Time Notifications</a>
+      <a href="module-06-frontend-architecture-testing.html">06. React Architecture &amp; Testing</a>
+    </aside>
+
+    <main class="main">
+      <header class="hero">
+        <span class="hero-kicker">Module 06 &bull; React 19 SPA, API Contract &amp; Automated Test Suite</span>
+        <h1>Frontend Architecture, Unified Error Handling &amp; Testing Strategy</h1>
+        <p>
+          How FinCore separates a fast React 19 + Vite 6 single-page application from its Spring Boot 4.1.1 REST API
+          using an XSS-safer in-memory JWT store, deduplicated cookie-based session bootstrap, consistent
+          <code>ApiErrorResponse</code> handling across all 17 exception handlers plus the 429 interceptor,
+          and a 28-test JUnit 5 / Mockito / Oracle integration baseline.
+        </p>
+        <div class="hero-stats">
+          <div class="hero-stat"><div class="lbl">Frontend Stack</div><div class="val">React 19 + Vite 6</div></div>
+          <div class="hero-stat"><div class="lbl">Source Layout</div><div class="val">21 JS/JSX &bull; 6 APIs</div></div>
+          <div class="hero-stat"><div class="lbl">Error Handlers</div><div class="val">17 + 429 Interceptor</div></div>
+          <div class="hero-stat"><div class="lbl">Verified Tests</div><div class="val">9 Files &bull; 28 Tests</div></div>
+        </div>
+      </header>
+
+      <!-- SECTION 1 -->
+      <section id="overview" class="doc-section">
+        <div class="sec-header"><span class="sec-num">1</span><h2>Executive Overview &amp; Frontend Engineering Philosophy</h2></div>
+        <p>
+          A digital banking frontend has a narrower margin for error than a typical content site: tokens must survive
+          page reloads without sitting in <code>localStorage</code>, concurrent requests must never race and trigger
+          refresh-token reuse revocation, errors must explain exactly which field or rate limit failed without leaking
+          SQL internals, and sensitive account data must stay masked on shared screens.
+        </p>
+        <div class="card-grid-3">
+          <div class="info-card purple">
+            <h4>Why React 19 + Vite 6</h4>
+            <p>
+              Declared in <code>frontend/package.json</code> with zero heavyweight UI frameworks: just
+              <code>react</code> (<code>^19.0.0</code>), <code>react-dom</code>, and <code>react-router-dom</code>
+              (<code>^7.1.5</code>). Vite 6 delivers native-ESM sub-second HMR in dev and lean Rollup bundling
+              (60 modules) for production without webpack boilerplate.
+            </p>
+          </div>
+          <div class="info-card blue">
+            <h4>Why Decoupled REST APIs</h4>
+            <p>
+              Separating <code>frontend/</code> from Spring Boot (no Thymeleaf/JSP coupling) lets the exact same
+              JSON contracts under <code>/api/**</code> serve web, iOS/Android, and partner clients. Backend deploys
+              independently as a stateless resource server while the UI ships as static assets behind a CDN or Nginx.
+            </p>
+          </div>
+          <div class="info-card green">
+            <h4>Why Minimal Dependencies</h4>
+            <p>
+              Plain <code>fetch</code> inside <code>authApi.js</code> avoids Axios supply-chain bloat and keeps
+              <code>credentials: 'include'</code>, Bearer injection, and <code>refreshInFlight</code> deduplication
+              completely transparent in ~100 readable lines of code — easy to audit and defend in security reviews.
+            </p>
+          </div>
+        </div>
+
+        <h3>Why <code>frontend/vite.config.js</code> Proxies <code>/api</code> to <code>http://localhost:8080</code></h3>
+        <pre><code>export default defineConfig({
+  plugins: [react()],
+  server: {
+    port: 5173,
+    proxy: {
+      '/api': {
+        target: 'http://localhost:8080',
+        changeOrigin: true,
+      },
+    },
+  },
+});</code></pre>
+        <p>
+          During local development the UI runs on <code>http://localhost:5173</code> and Spring Boot runs on
+          <code>http://localhost:8080</code>. Proxying <code>/api</code> makes every browser request
+          <strong>same-origin</strong> to <code>localhost:5173</code>:
+        </p>
+        <ul>
+          <li><strong>No CORS preflight noise</strong> on every <code>POST</code>/<code>PATCH</code>/<code>Authorization</code> header during development (even though <code>SecurityConfig</code> still configures CORS for <code>http://localhost:5173</code> in case clients call <code>:8080</code> directly).</li>
+          <li><strong>Reliable <code>HttpOnly; SameSite=Strict</code> cookies:</strong> Because the browser perceives <code>POST /api/auth/login</code> and <code>POST /api/auth/refresh</code> as same-origin calls, it reliably stores and forwards the <code>fincore_refresh</code> cookie scoped to <code>path=/api/auth</code> without cross-site blocking.</li>
+          <li><strong>Environment-agnostic API calls:</strong> All 6 modules under <code>frontend/src/api/</code> call relative paths like <code>/api/accounts</code> — zero hardcoded <code>localhost:8080</code> hostnames to swap out in staging or production.</li>
+        </ul>
+      </section>
+
+      <!-- SECTION 2 -->
+      <section id="requirements" class="doc-section">
+        <div class="sec-header"><span class="sec-num">2</span><h2>Requirement Gathering (Non-Functional &amp; UX Baseline)</h2></div>
+        <table>
+          <thead><tr><th>Category</th><th>Concrete Requirement</th><th>How FinCore Implements It</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><strong>UX &amp; Friction</strong></td>
+              <td>Zero login flash on tab refresh; clear step progression for multi-field banking forms; instant feedback.</td>
+              <td>Blocking <code>checking</code> boot screen during <code>restoreSession()</code>; 3-step <code>OpenAccountWizard</code>; live <code>PasswordStrength</code> bar; INR formatting via <code>Intl.NumberFormat('en-IN')</code>.</td>
+            </tr>
+            <tr>
+              <td><strong>Accessibility</strong></td>
+              <td>Screen-reader-friendly alerts, semantic landmarks, clear toggle labels, keyboard-usable forms.</td>
+              <td><code>role="alert"</code> and <code>role="status"</code> banners in <code>LoginPage</code> &amp; <code>RegisterPage</code>; dynamic <code>aria-label</code> on <code>PasswordInput</code> toggle; <code>&lt;label htmlFor&gt;</code> bindings; <code>&lt;nav&gt;</code>, <code>&lt;aside&gt;</code>, <code>&lt;main&gt;</code>, <code>&lt;header&gt;</code> landmarks.</td>
+            </tr>
+            <tr>
+              <td><strong>Security</strong></td>
+              <td>Protect JWTs from XSS, protect refresh cookies from CSRF/theft, prevent shoulder-surfing and race bugs.</td>
+              <td>In-memory <code>accessToken</code>; <code>HttpOnly; SameSite=Strict</code> cookie on <code>/api/auth</code>; <code>refreshInFlight</code> deduplication; masked account numbers &amp; PAN; clearing raw PAN/Aadhaar inputs after profile submit.</td>
+            </tr>
+            <tr>
+              <td><strong>Responsive Layout</strong></td>
+              <td>Usable across desktop banking dashboards, laptops, tablets, and narrow mobile viewports.</td>
+              <td>Two CSS breakpoints in <code>frontend/src/index.css</code> (1,096 lines): <code>@media (max-width: 1024px)</code> collapses KPI grid to 2 columns and splits dashboard vertically; <code>@media (max-width: 820px)</code> stacks <code>.sidebar</code> and <code>.auth-shell</code> into 1 column.</td>
+            </tr>
+            <tr>
+              <td><strong>Error Consistency</strong></td>
+              <td>Every REST failure — validation, domain rule, auth, conflict, 429 throttle, or 500 crash — parsed identically.</td>
+              <td>Single Java <code>record ApiErrorResponse</code> across <code>GlobalExceptionHandler</code> and <code>LoginRateLimitInterceptor</code>; normalized in <code>authApi.js</code> into <code>Error</code> objects with <code>err.status</code> and <code>err.validationErrors</code>.</td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="callout tip">
+          <strong>Accessibility Gap to Note in Interviews:</strong> While <code>LoginPage</code> and <code>RegisterPage</code> already use
+          <code>role="alert"</code> / <code>role="status"</code>, modals in <code>DashboardPage</code> and <code>BeneficiariesPage</code>
+          currently use clickable <code>&lt;div className="modal-backdrop"&gt;</code> containers. Production hardening would add
+          <code>role="dialog"</code>, <code>aria-modal="true"</code>, <code>Escape</code>-key close, and focus trapping.
+        </div>
+      </section>
+
+      <!-- SECTION 3 -->
+      <section id="architecture" class="doc-section">
+        <div class="sec-header"><span class="sec-num">3</span><h2>High-Level &amp; Low-Level Frontend Architecture</h2></div>
+        <p>
+          FinCore enforces a strict one-way layered architecture inside <code>frontend/src/</code> (22 total files:
+          <code>main.jsx</code>, <code>App.jsx</code>, <code>index.css</code>, 6 API modules, 5 reusable components, and 8 pages).
+          Pages never call <code>fetch()</code> directly; every HTTP request flows through the centralized transport in
+          <code>authApi.js</code>.
+        </p>
+
+        <div class="flow-diagram">
+          <div class="flow-row">
+            <div class="flow-box ui"><strong>main.jsx</strong><span>StrictMode + #root</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box ui"><strong>App.jsx</strong><span>restoreSession() Boot</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box sec"><strong>Route Guards</strong><span>checking / auth state</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box ui"><strong>AppShell / AuthLayout</strong><span>Persistent Chrome</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box ui"><strong>8 Page Views</strong><span>Dashboard, Payees, etc.</span></div>
+          </div>
+          <div class="flow-row" style="margin-top:0.85rem;">
+            <div class="flow-box api"><strong>6 API Helpers</strong><span>authorizedFetch + Cookie</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box api"><strong>Vite Proxy</strong><span>/api &rarr; :8080</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box sec"><strong>Security + RateLimit</strong><span>JWT, CORS, 429 JSON</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box svc"><strong>Spring Boot</strong><span>Controllers &amp; Services</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box db"><strong>GlobalExceptionHandler</strong><span>ApiErrorResponse JSON</span></div>
+          </div>
+        </div>
+
+        <h3>Low-Level Module Responsibility Matrix (All 6 API Modules)</h3>
+        <table>
+          <thead><tr><th>API File</th><th>Auth Mode</th><th>Backend Controller &amp; Key Endpoints</th><th>Primary Consumers</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><code>api/authApi.js</code></td>
+              <td>Mixed (<code>request</code> &amp; <code>authorizedFetch</code>)</td>
+              <td><code>AuthController</code> (<code>/api/auth/*</code>), <code>CurrentUserController</code> (<code>/api/auth/me</code>), <code>CustomerController</code> (<code>/api/customers/register</code>)</td>
+              <td><code>App.jsx</code>, <code>AppShell</code>, <code>LoginPage</code>, <code>RegisterPage</code>, <code>ForgotPasswordPage</code>, <code>SecurityPage</code>, all other API modules</td>
+            </tr>
+            <tr>
+              <td><code>api/accountApi.js</code></td>
+              <td><code>authorizedFetch</code></td>
+              <td><code>AccountController</code>: <code>/types</code>, <code>/branches</code>, <code>GET/POST /api/accounts</code>, <code>PATCH /{id}/freeze</code>, <code>/unfreeze</code>, <code>POST /{id}/close</code>, <code>GET /{id}/history</code></td>
+              <td><code>DashboardPage</code>, <code>OpenAccountWizard</code></td>
+            </tr>
+            <tr>
+              <td><code>api/beneficiaryApi.js</code></td>
+              <td><code>authorizedFetch</code></td>
+              <td><code>BeneficiaryController</code>: <code>GET/POST /api/beneficiaries</code>, <code>POST /{id}/confirm</code>, <code>PUT /{id}</code>*, <code>PATCH /activate</code>, <code>/deactivate</code>, <code>DELETE /{id}</code>, <code>GET /{id}/history</code></td>
+              <td><code>BeneficiariesPage</code> (*<code>updateBeneficiary</code> ready for edit UI)</td>
+            </tr>
+            <tr>
+              <td><code>api/notificationApi.js</code></td>
+              <td><code>authorizedFetch</code></td>
+              <td><code>NotificationController</code>: <code>GET ?channel=</code>, <code>GET /unread-count</code>, <code>PATCH /{id}/read</code>, <code>PATCH /read-all</code>, <code>GET/PUT /preferences</code>, <code>POST /test</code></td>
+              <td><code>AppShell</code> (badge), <code>NotificationsPage</code></td>
+            </tr>
+            <tr>
+              <td><code>api/otpApi.js</code></td>
+              <td><code>authorizedFetch</code></td>
+              <td><code>OtpController</code>: <code>POST /api/otp/kyc/send</code>, <code>/kyc/verify</code>, <code>/beneficiary/send</code>, <code>/unfreeze/send</code>, <code>GET /sandbox-inbox</code></td>
+              <td><code>OpenAccountWizard</code>, <code>DashboardPage</code>, <code>BeneficiariesPage</code>, <code>ProfilePage</code></td>
+            </tr>
+            <tr>
+              <td><code>api/profileApi.js</code></td>
+              <td><code>authorizedFetch</code></td>
+              <td><code>CustomerController</code>: <code>GET/PUT /api/customers/profile</code>, <code>email/send-otp</code>, <code>email/verify</code>, <code>mobile/send-otp</code>, <code>mobile/verify</code></td>
+              <td><code>ProfilePage</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- SECTION 4 -->
+      <section id="session-flow" class="doc-section">
+        <div class="sec-header"><span class="sec-num">4</span><h2>Complete Session &amp; Auth Flow in React</h2></div>
+        <p>
+          FinCore implements the <strong>short-lived in-memory access token + rotating HttpOnly refresh cookie</strong>
+          pattern across <code>main.jsx</code>, <code>App.jsx</code>, and <code>frontend/src/api/authApi.js</code>.
+          The JWT (15-minute TTL configured by <code>fincore.jwt.access-token-minutes=15</code>) is stored only in a
+          module-scoped JavaScript variable — never <code>localStorage</code> or <code>sessionStorage</code>.
+        </p>
+
+        <div class="card-grid">
+          <div class="info-card purple">
+            <h4>1. Module-Scoped Memory Cache</h4>
+            <p>
+              <code>let accessToken = null;</code> and <code>let currentUserCache = null;</code> live privately inside
+              <code>authApi.js</code> (exposed only via <code>getToken()</code> / <code>getCachedUser()</code>).
+              A full browser reload wipes them automatically, limiting the window and reach of any XSS payload.
+            </p>
+          </div>
+          <div class="info-card blue">
+            <h4>2. Silent Session Bootstrap (<code>App.jsx</code>)</h4>
+            <p>
+              On mount, <code>useEffect</code> calls <code>restoreSession()</code> with an <code>active</code> cleanup
+              flag (preventing setState-after-unmount warnings, especially under React 19 <code>StrictMode</code>
+              double-invocation). Until it resolves, <code>if (checking)</code> renders <code>.boot-screen</code> so
+              logged-in users never see a brief flash of <code>/login</code>.
+            </p>
+          </div>
+        </div>
+
+        <h3>Preventing Concurrent Refresh Storms with <code>refreshInFlight</code></h3>
+        <p>
+          Think about what happens when React <code>StrictMode</code> mounts <code>App.jsx</code> twice in dev, or when
+          <code>DashboardPage</code> fires 4 parallel calls via <code>Promise.all([fetchCurrentUser(), fetchMyAccounts(), fetchAccountTypes(), fetchBranches()])</code>
+          right as the 15-minute JWT expires. Without deduplication, all 4 calls would receive <code>401</code> and send
+          <strong>4 simultaneous <code>POST /api/auth/refresh</code> requests using the same cookie</strong>. Because the
+          backend rotates refresh tokens and treats reuse of an already-rotated token as theft (revoking the entire
+          token family!), the user would be forcefully logged out.
+        </p>
+        <pre><code>let refreshInFlight = null;
+
+export async function restoreSession() {
+  if (!refreshInFlight) {
+    refreshInFlight = fetch('/api/auth/refresh', {
+      method: 'POST',
+      credentials: 'include', // Browser attaches HttpOnly fincore_refresh cookie
+    })
+      .then(async (res) => {
+        if (!res.ok) { clearSession(); return false; }
+        const data = await parseJsonSafe(res);
+        if (data?.accessToken) { saveSession(data); return true; }
+        clearSession(); return false;
+      })
+      .catch(() => { clearSession(); return false; })
+      .finally(() => { refreshInFlight = null; });
+  }
+  return refreshInFlight; // All concurrent callers await the exact same Promise
+}</code></pre>
+
+        <h3>Single Auto-Retry on <code>401</code> in <code>authorizedFetch()</code></h3>
+        <pre><code>export async function authorizedFetch(url, options = {}, retried = false) {
+  const headers = {
+    ...(options.headers || {}),
+    ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+  };
+  const res = await fetch(url, { credentials: 'include', ...options, headers });
+
+  if (res.status === 401 && !retried) {
+    const restored = await restoreSession();
+    if (restored) {
+      return authorizedFetch(url, options, true); // Retry exactly once with new JWT
+    }
+  }
+  const data = await parseJsonSafe(res);
+  if (!res.ok) {
+    const err = new Error(data?.message || 'Request failed');
+    err.status = res.status;
+    err.validationErrors = data?.validationErrors || {};
+    throw err;
+  }
+  return data;
+}</code></pre>
+        <ul>
+          <li><strong>Why <code>retried = false</code>?</strong> Guarantees at most <em>one</em> retry loop — if the server rejects the freshly rotated token with another <code>401</code> (e.g., revoked account or clock skew), the error bubbles up immediately instead of causing an infinite loop.</li>
+          <li><strong>Why <code>credentials: 'include'</code> everywhere?</strong> Ensures both <code>POST /api/auth/login</code> (receiving <code>Set-Cookie: fincore_refresh=...</code>) and <code>POST /api/auth/refresh</code> / <code>logout</code> (sending it back) work identically across proxied and CORS origins.</li>
+          <li><strong>Route Protection &amp; Logout State Sync:</strong> <code>App.jsx</code> guards every public route (<code>/login</code>, <code>/register</code>, <code>/forgot-password</code>) and every protected route (<code>/dashboard</code>, <code>/beneficiaries</code>, <code>/notifications</code>, <code>/profile</code>, <code>/security</code>) with declarative <code>&lt;Navigate ... replace /&gt;</code>. Passing <code>onAuthenticated={() =&gt; setAuthenticated(true)}</code> and <code>onLoggedOut={() =&gt; setAuthenticated(false)}</code> keeps React router state synchronized with memory across login, <code>logoutCustomer()</code>, <code>logoutAllDevices()</code>, <code>changePassword()</code> (which clears the local session because the backend invalidates tokens), and unrecoverable <code>401</code>s inside pages.</li>
+        </ul>
+      </section>
+
+      <!-- SECTION 5 -->
+      <section id="components" class="doc-section">
+        <div class="sec-header"><span class="sec-num">5</span><h2>Component Design &amp; Reusable UI Patterns</h2></div>
+        <p>
+          All 5 shared components under <code>frontend/src/components/</code> cleanly separate layout shells,
+          multi-step business workflows, and low-level form inputs:
+        </p>
+        <table>
+          <thead><tr><th>Component</th><th>Pattern &amp; Responsibility</th><th>State / Props Contract</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><code>AppShell.jsx</code></td>
+              <td>Authenticated portal shell: sticky sidebar with <code>NavLink</code> active-route styling, upcoming module roadmap (M5 Fund Transfer, M6 Ledger, M8 Cards, M9 Deposits), topbar Alerts link, user initials avatar from <code>getCachedUser()</code>, and Sign Out button.</td>
+              <td>Props: <code>title</code>, <code>subtitle</code>, <code>onLoggedOut</code>, <code>children</code>. Local <code>unread</code> state polled via <code>fetchUnreadCount()</code> inside <code>useEffect(..., [title])</code>.</td>
+            </tr>
+            <tr>
+              <td><code>AuthLayout.jsx</code></td>
+              <td>Pure presentational split-screen wrapper shared by <code>LoginPage</code>, <code>RegisterPage</code>, and <code>ForgotPasswordPage</code>. Zero hooks, zero API calls.</td>
+              <td>Props: <code>title</code>, <code>subtitle</code>, <code>features[]</code>, <code>footerText</code>, <code>children</code>.</td>
+            </tr>
+            <tr>
+              <td><code>OpenAccountWizard.jsx</code></td>
+              <td>3-step state machine for realistic account onboarding (456 lines). Step 1 auto-fills <code>initialDeposit</code> from the selected <code>accountType.minimumBalance</code>. Step 2 collects PAN/DOB/occupation and <strong>gates progression on <code>otpVerified === true</code></strong>. Step 3 captures mode of operation, nominee, and terms acceptance before calling <code>POST /api/accounts</code>.</td>
+              <td>Props: <code>accountTypes</code>, <code>branches</code>, <code>onCreated</code>, <code>onError</code>. Manages <code>step</code> (1–3), <code>form</code>, <code>fieldErrors</code>, <code>otpId/Code/Verified/Busy</code>, and dev sandbox inbox drawer.</td>
+            </tr>
+            <tr>
+              <td><code>PasswordInput.jsx</code></td>
+              <td>Controlled password wrapper with local visibility toggle switching <code>type="password"</code> &harr; <code>"text"</code>, <code>maxLength={72}</code> (matching BCrypt's 72-byte limit!), and accessible <code>aria-label</code>.</td>
+              <td>Props: <code>id</code>, <code>name</code>, <code>value</code>, <code>onChange</code>, <code>placeholder</code>, <code>autoComplete</code>, <code>minLength</code>, <code>maxLength</code>, <code>required</code>.</td>
+            </tr>
+            <tr>
+              <td><code>PasswordStrength.jsx</code></td>
+              <td>Exports pure helper <code>checkPasswordRules(password)</code> plus live meter (<code>weak</code> &le; 2, <code>medium</code> &le; 4, <code>strong</code> = 5): 12–72 chars, uppercase, lowercase, number, special char. Hides cleanly when empty.</td>
+              <td>Prop: <code>password</code>. Pure UI hint — Spring Boot re-validates on submit.</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h3>Cross-Page Interactive UI Patterns</h3>
+        <div class="card-grid">
+          <div class="info-card teal">
+            <h4>Account Reveal &amp; Copy IFSC (<code>DashboardPage.jsx</code>)</h4>
+            <p>
+              <code>maskAcctNo()</code> masks all digits except the last 4 (<code>•••• •••• 0001</code>) by default.
+              Clicking <em>Reveal</em> flips <code>revealedIds[accountId]</code> independently per card (never global reveal).
+              <em>Copy IFSC</em> invokes <code>navigator.clipboard?.writeText(text)</code> and shows a success banner.
+            </p>
+          </div>
+          <div class="info-card blue">
+            <h4>Modals, Tabs &amp; Toggle Switches</h4>
+            <p>
+              <strong>Modals:</strong> Freeze, OTP Unfreeze, and Status Timeline in <code>DashboardPage</code>; Audit History in <code>BeneficiariesPage</code> (backdrop click closes; inner card calls <code>e.stopPropagation()</code>).<br />
+              <strong>Tabs:</strong> <code>.tabs-bar</code> switches Password vs OTP login (<code>LoginPage</code>) and History / Preferences / Test (<code>NotificationsPage</code>).<br />
+              <strong>Switches:</strong> CSS <code>.switch</code> + <code>.slider</code> toggles email/SMS preferences while keeping mandatory OTP alerts non-disableable.
+            </p>
+          </div>
+        </div>
+        <div class="callout warn">
+          <strong>Subtle UX Detail Caught in Code Review:</strong> <code>AppShell.jsx</code> refreshes the unread notification badge
+          with <code>useEffect(() =&gt; { ... }, [title])</code>. That means switching pages refreshes the badge, whereas
+          clicking <em>Mark read</em> inside <code>NotificationsPage</code> updates the page KPI immediately but leaves the
+          sidebar badge stale until navigation. Passing a refresh callback or moving notification state to Context/React Query
+          solves this cleanly.
+        </div>
+      </section>
+
+      <!-- SECTION 6 -->
+      <section id="error-contract" class="doc-section">
+        <div class="sec-header"><span class="sec-num">6</span><h2>Unified Error Handling Contract</h2></div>
+        <p>
+          Every backend failure is serialized into the immutable Java record <code>com.fincore.common.ApiErrorResponse</code>:
+        </p>
+        <pre><code>public record ApiErrorResponse(
+        LocalDateTime timestamp,
+        int status,
+        String error,
+        String message,
+        String path,
+        Map&lt;String, String&gt; validationErrors
+) {}</code></pre>
+        <p>
+          Below is the complete mapping of <strong>all 17 <code>@ExceptionHandler</code> methods</strong> in
+          <code>GlobalExceptionHandler.java</code> plus <code>LoginRateLimitInterceptor.java</code> (which runs before
+          controllers and therefore bypasses <code>@RestControllerAdvice</code>, writing matching JSON manually):
+        </p>
+        <table>
+          <thead><tr><th>Exception / Source</th><th>HTTP</th><th>Message &amp; Headers</th><th>React UI Handling</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><code>MethodArgumentNotValidException</code></td>
+              <td><span class="badge badge-put">400</span></td>
+              <td><code>"Validation failed"</code> + first error per field in <code>validationErrors</code></td>
+              <td>Maps keys into <code>setFieldErrors(err.validationErrors)</code> under matching inputs + top alert.</td>
+            </tr>
+            <tr>
+              <td><code>AccountOperationException</code></td>
+              <td><span class="badge badge-put">400</span></td>
+              <td>Domain message (e.g., underage, non-zero close, compliance hold)</td>
+              <td>Banner error inside <code>DashboardPage</code> / <code>OpenAccountWizard</code>.</td>
+            </tr>
+            <tr>
+              <td><code>BeneficiaryOperationException</code></td>
+              <td><span class="badge badge-put">400</span></td>
+              <td>Domain message (e.g., A/C mismatch, self-add, invalid state)</td>
+              <td>Error alert banner on <code>BeneficiariesPage</code>.</td>
+            </tr>
+            <tr>
+              <td><code>OtpException</code></td>
+              <td><span class="badge badge-put">400</span></td>
+              <td>OTP invalid, expired, max attempts reached, or wrong purpose</td>
+              <td>Error alert in wizard / modal / login / recovery OTP form.</td>
+            </tr>
+            <tr>
+              <td><code>IllegalArgumentException</code></td>
+              <td><span class="badge badge-put">400</span></td>
+              <td><code>ex.getMessage()</code> (invalid channel, bad input state)</td>
+              <td>Top error banner on invoking page.</td>
+            </tr>
+            <tr>
+              <td><code>HttpMessageNotReadableException</code></td>
+              <td><span class="badge badge-put">400</span></td>
+              <td><code>"Request body is missing or contains invalid JSON"</code></td>
+              <td>Displayed as <code>err.message</code> in page alert.</td>
+            </tr>
+            <tr>
+              <td><code>ConstraintViolationException</code></td>
+              <td><span class="badge badge-put">400</span></td>
+              <td><code>"Request validation failed"</code></td>
+              <td>Displayed as <code>err.message</code> in page alert.</td>
+            </tr>
+            <tr>
+              <td><code>InvalidCredentialsException</code></td>
+              <td><span class="badge badge-del">401</span></td>
+              <td>Always generic <code>"Invalid email or password"</code> (anti-enumeration)</td>
+              <td>Shows generic alert on <code>LoginPage</code>; never reveals whether email exists.</td>
+            </tr>
+            <tr>
+              <td><code>InvalidTokenException</code></td>
+              <td><span class="badge badge-del">401</span></td>
+              <td><code>ex.getMessage()</code> (expired/revoked/reused refresh token)</td>
+              <td><code>authorizedFetch</code> tries 1 silent refresh; if that fails, clears session and redirects to <code>/login</code>.</td>
+            </tr>
+            <tr>
+              <td><code>AccountNotFoundException</code></td>
+              <td><span class="badge badge-get">404</span></td>
+              <td><code>ex.getMessage()</code> (scoped to <code>customerId</code> to prevent IDOR)</td>
+              <td>Error banner on <code>DashboardPage</code>.</td>
+            </tr>
+            <tr>
+              <td><code>BeneficiaryNotFoundException</code></td>
+              <td><span class="badge badge-get">404</span></td>
+              <td><code>ex.getMessage()</code> (scoped to <code>customerId</code>)</td>
+              <td>Error banner on <code>BeneficiariesPage</code>.</td>
+            </tr>
+            <tr>
+              <td><code>DuplicateEmailException</code></td>
+              <td><span class="badge badge-patch">409</span></td>
+              <td><code>ex.getMessage()</code></td>
+              <td>Error alert on <code>RegisterPage</code> / <code>ProfilePage</code>.</td>
+            </tr>
+            <tr>
+              <td><code>DuplicateMobileException</code></td>
+              <td><span class="badge badge-patch">409</span></td>
+              <td><code>ex.getMessage()</code> (also reused for duplicate PAN)</td>
+              <td>Error alert on <code>RegisterPage</code> / <code>ProfilePage</code>.</td>
+            </tr>
+            <tr>
+              <td><code>DuplicateBeneficiaryException</code></td>
+              <td><span class="badge badge-patch">409</span></td>
+              <td><code>ex.getMessage()</code> (active payee already exists)</td>
+              <td>Error alert on <code>BeneficiariesPage</code>.</td>
+            </tr>
+            <tr>
+              <td><code>DataIntegrityViolationException</code></td>
+              <td><span class="badge badge-patch">409</span></td>
+              <td>Generic <code>"The request conflicts with existing data"</code> (hides Oracle constraint names)</td>
+              <td>Safe conflict message rendered without leaking DB schema.</td>
+            </tr>
+            <tr>
+              <td><code>OtpRateLimitException</code></td>
+              <td><span class="badge badge-del">429</span></td>
+              <td><code>ex.getMessage()</code> + <code>Retry-After: &lt;seconds&gt;</code> header</td>
+              <td>Shown in alert banner (<code>request()</code> also supplies a 429 fallback string).</td>
+            </tr>
+            <tr>
+              <td><code>Exception</code> (catch-all)</td>
+              <td><span class="badge badge-del">500</span></td>
+              <td>Generic <code>"An unexpected error occurred"</code>; full trace logged server-side with MDC <code>correlationId</code></td>
+              <td>Safe fallback alert; never leaks Java stack traces to browser.</td>
+            </tr>
+            <tr>
+              <td><code>LoginRateLimitInterceptor</code></td>
+              <td><span class="badge badge-del">429</span></td>
+              <td>Manual JSON matching <code>ApiErrorResponse</code> + <code>Retry-After</code> (10/min default, 6/min strict OTP/register/reset)</td>
+              <td>Parsed identically by <code>parseJsonSafe</code>; <code>authApi.js</code> shows wait message.</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- SECTION 7 -->
+      <section id="security" class="doc-section">
+        <div class="sec-header"><span class="sec-num">7</span><h2>Frontend Security Deep Dive</h2></div>
+        <div class="card-grid">
+          <div class="info-card red">
+            <h4>XSS vs. <code>localStorage</code></h4>
+            <p>
+              Storing JWTs in <code>localStorage</code> makes them trivial for any injected script (or compromised npm
+              dependency) to steal permanently with one call: <code>localStorage.getItem('token')</code>.
+              FinCore keeps <code>accessToken</code> in a private ES module closure in <code>authApi.js</code> and
+              never renders untrusted HTML (no <code>dangerouslySetInnerHTML</code> anywhere in <code>src/</code>).
+              React auto-escapes JSX interpolations by default.
+            </p>
+          </div>
+          <div class="info-card amber">
+            <h4>CSRF &amp; <code>SameSite=Strict</code> Cookie Trade-off</h4>
+            <p>
+              <code>SecurityConfig.java</code> disables Spring CSRF tokens because normal API endpoints require an
+              <code>Authorization: Bearer</code> header (not auto-sent by browsers). However, <code>/api/auth/refresh</code>
+              and <code>/api/auth/logout</code> <em>do</em> rely on the <code>fincore_refresh</code> cookie. FinCore
+              defends them using <code>HttpOnly</code>, <code>SameSite=Strict</code>, <code>path=/api/auth</code>,
+              <code>secure=${fincore.cookie.secure}</code> (set <code>true</code> in HTTPS prod), and strict CORS origin allowlisting.
+            </p>
+          </div>
+          <div class="info-card blue">
+            <h4>Client vs. Server Validation</h4>
+            <p>
+              Forms use <code>noValidate</code> on <code>&lt;form&gt;</code> so backend Bean Validation messages render
+              consistently, while offering lightweight UX checks (password confirm match, <code>PasswordStrength</code>,
+              6-digit OTP button disabling, uppercase PAN formatting). <strong>All security invariants</strong> (age 18+,
+              min balance, BCrypt policy, OTP consumption, lockout) are enforced authoritatively in Spring Boot services
+              and Oracle constraints.
+            </p>
+          </div>
+          <div class="info-card green">
+            <h4>Never Trust Hidden UI Buttons for RBAC</h4>
+            <p>
+              <code>DashboardPage</code> hides the <em>Unfreeze (OTP)</em> and <em>Close</em> buttons when
+              <code>acct.frozenByType === 'COMPLIANCE'</code> — purely as UX courtesy. A malicious user can still replay
+              <code>PATCH /api/accounts/{id}/unfreeze</code> with <code>curl</code>. The real enforcement is inside
+              <code>AccountServiceImpl</code> (verified by <code>unfreezeAccount_shouldBlockCustomerFromLiftingComplianceFreeze</code>)
+              plus <code>@EnableMethodSecurity</code> / <code>@PreAuthorize</code> on admin routes.
+            </p>
+          </div>
+        </div>
+        <h3>Data Masking &amp; Response Hardening Headers</h3>
+        <ul>
+          <li><strong>UI Masking:</strong> Full bank account numbers are masked via <code>maskAcctNo()</code> until explicitly toggled; backend returns only masked PAN/Aadhaar strings (Aadhaar is SHA-256 hashed at rest); <code>ProfilePage</code> clears raw <code>panNumber</code> and <code>aadhaarNumber</code> inputs immediately after submit; <code>NotificationsPage</code> shows <code>maskedRecipient</code>.</li>
+          <li><strong>HTTP Security Headers (<code>SecurityConfig.java</code>):</strong> <code>X-Content-Type-Options: nosniff</code>, <code>X-Frame-Options: DENY</code> (clickjacking defense), <code>Referrer-Policy: no-referrer</code>, and HSTS (<code>max-age=31536000; includeSubDomains</code>).</li>
+          <li><strong>Dev-Only Sandbox Guard:</strong> Sandbox inbox endpoints return <code>404</code> when <code>fincore.sandbox.inbox-enabled=false</code> in production.</li>
+        </ul>
+      </section>
+
+      <!-- SECTION 8 -->
+      <section id="testing" class="doc-section">
+        <div class="sec-header"><span class="sec-num">8</span><h2>Complete Testing Strategy &amp; Inventory (9 Files &bull; 28 Tests)</h2></div>
+        <p>
+          FinCore mixes fast, isolated <strong>JUnit 5 + Mockito unit tests</strong> (7 files, 26 tests — zero DB startup)
+          with <strong><code>@SpringBootTest</code> integration tests</strong> against live Oracle 23ai Free
+          (<code>FREEPDB1</code>; 2 files, 2 tests) verifying wiring, JPA mappings, and persistence.
+        </p>
+
+        <table>
+          <thead><tr><th>Test File</th><th>Type</th><th>#</th><th>What Every Test Verifies</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><code>FincoreApplicationTests.java</code></td>
+              <td><span class="badge badge-get">@SpringBootTest</span></td>
+              <td>1</td>
+              <td><code>contextLoads</code> — boots the full Spring context, SecurityFilterChain, JPA repositories, and Oracle schema validation (<code>ddl-auto=validate</code>).</td>
+            </tr>
+            <tr>
+              <td><code>LoginAuditServiceTest.java</code></td>
+              <td><span class="badge badge-get">@SpringBootTest</span></td>
+              <td>1</td>
+              <td><code>shouldSaveLoginAuditRecord</code> — persists a real <code>FAILURE</code> audit row into Oracle with <code>@ActiveProfiles("test")</code> and asserts row count increases.</td>
+            </tr>
+            <tr>
+              <td><code>AccountServiceImplTest.java</code></td>
+              <td><span class="badge badge-post">Mockito Unit</span></td>
+              <td>4</td>
+              <td>Rejects underage applicant (&lt;18) with no OTP/DB calls; rejects closing non-zero balance; freezes/unfreezes with OTP + 2 history writes; blocks customer from lifting <code>COMPLIANCE</code> freeze.</td>
+            </tr>
+            <tr>
+              <td><code>AuthServiceTest.java</code></td>
+              <td><span class="badge badge-post">Mockito Unit</span></td>
+              <td>6</td>
+              <td>Active login + audit + alert; <strong>dummy BCrypt check</strong> on unknown email (timing-attack mitigation); blocks <code>PENDING_VERIFICATION</code>; rejects locked account; records failure on wrong password; mobile OTP login resets attempts.</td>
+            </tr>
+            <tr>
+              <td><code>RefreshTokenServiceTest.java</code></td>
+              <td><span class="badge badge-post">Mockito Unit</span></td>
+              <td>2</td>
+              <td>Rotates token within same <code>familyId</code> (revokes old, sets <code>replacedByHash</code>, saves 2 rows); triggers <code>revokeFamily()</code> when a revoked token is reused.</td>
+            </tr>
+            <tr>
+              <td><code>BeneficiaryServiceImplTest.java</code></td>
+              <td><span class="badge badge-post">Mockito Unit</span></td>
+              <td>3</td>
+              <td>Rejects mismatched double-entry A/C numbers; rejects adding own internal account; full add (<code>PENDING_OTP</code>) &rarr; OTP confirm (<code>ACTIVE</code>) applies 24-hr ₹50,000 cooling-off cap.</td>
+            </tr>
+            <tr>
+              <td><code>CustomerServiceTest.java</code></td>
+              <td><span class="badge badge-post">Mockito Unit</span></td>
+              <td>4</td>
+              <td>Normalizes email/PAN, hashes Aadhaar, assigns role &amp; sends OTP; rejects duplicate email, duplicate mobile, and duplicate PAN (note: currently throws <code>DuplicateMobileException</code> for duplicate PAN).</td>
+            </tr>
+            <tr>
+              <td><code>NotificationServiceTest.java</code></td>
+              <td><span class="badge badge-post">Mockito Unit</span></td>
+              <td>3</td>
+              <td>Routes to Sandbox when no live provider enabled; respects customer SMS opt-out on async alerts; marks <code>FAILED</code>, increments <code>retryCount</code>, and stores <code>errorMessage</code> on SMTP failure.</td>
+            </tr>
+            <tr>
+              <td><code>OtpServiceTest.java</code></td>
+              <td><span class="badge badge-post">Mockito Unit</span></td>
+              <td>4</td>
+              <td>Hashes OTP, masks email (<code>t***@example.com</code>), dispatches async; marks verified on valid code; increments <code>attempts</code> on wrong code; throws <code>OtpRateLimitException</code> at 5/hr cap.</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h3>Stub Patterns &amp; Why Financial Apps Need Next-Tier Tests</h3>
+        <div class="card-grid">
+          <div class="info-card purple">
+            <h4>Why <code>CustomerStub</code> &amp; <code>AccountTypeStub</code>?</h4>
+            <p>
+              JPA entities keep auto-generated IDs and reference-table fields read-only (no public setters for
+              <code>customerId</code> or <code>typeCode</code>), protecting invariants in production code. Test files use
+              private static subclasses (<code>CustomerStub</code> in <code>AuthServiceTest</code> / <code>OtpServiceTest</code>;
+              <code>AccountTypeStub</code> in <code>AccountServiceImplTest</code>) overriding getters instead of adding
+              unsafe setters or pulling in reflection hacks. (<em>Code note:</em> <code>OtpServiceTest.CustomerStub</code>
+              accepts <code>id</code> in its constructor without overriding <code>getCustomerId()</code> yet.)
+            </p>
+          </div>
+          <div class="info-card amber">
+            <h4>What Banking Systems Need Next in CI</h4>
+            <ul>
+              <li><strong>Testcontainers Oracle Free:</strong> Ephemeral per-build DB so tests run deterministically in CI without depending on a local Oracle install.</li>
+              <li><strong>Concurrency / Race Tests:</strong> <code>ExecutorService</code> + <code>CountDownLatch</code> verifying <code>@Version</code> optimistic locking, atomic lockout, and double-spend protection.</li>
+              <li><strong>Idempotency &amp; Controller Slice Tests:</strong> <code>@WebMvcTest</code> / <code>MockMvc</code> asserting exact HTTP statuses, <code>Retry-After</code> headers, and <code>ApiErrorResponse</code> JSON contracts.</li>
+              <li><strong>Frontend Tests:</strong> Vitest + React Testing Library for <code>refreshInFlight</code> deduplication and <code>OpenAccountWizard</code> gating, plus Playwright E2E for full login &rarr; open account &rarr; logout flows.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 9 -->
+      <section id="build-deploy" class="doc-section">
+        <div class="sec-header"><span class="sec-num">9</span><h2>Performance, Build &amp; Deployment Notes</h2></div>
+        <ul>
+          <li><strong>Vite Production Build:</strong> <code>npm run build</code> runs Rollup over React 19, React Router 7, and all 21 JS/JSX source files + CSS (<strong>60 modules</strong> transformed into fingerprinted static assets in <code>dist/</code> for aggressive immutable caching).</li>
+          <li><strong>Data Fetching &amp; Parallelism:</strong> <code>DashboardPage</code> and <code>NotificationsPage</code> already batch independent reads with <code>Promise.all()</code> to eliminate request waterfalls, and <code>useCallback</code> memoizes loaders cleanly.</li>
+          <li><strong>Production Serving Topology (Nginx):</strong> In production, Vite's dev proxy does <em>not</em> exist. Serve <code>dist/</code> from Nginx (or CDN + Nginx ingress) with SPA fallback (<code>try_files $uri /index.html</code>) and reverse-proxy <code>/api/</code> to the Spring Boot upstream. Keep both under the same HTTPS origin so <code>HttpOnly; Secure; SameSite=Strict</code> cookies continue working seamlessly without CORS overhead.</li>
+          <li><strong>High-Impact Future Frontend Enhancements:</strong>
+            (1) <strong>React Query (TanStack Query)</strong> for caching, background refetch, and instant unread badge invalidation;
+            (2) <strong>TypeScript</strong> sharing OpenAPI-generated DTO types with Spring Boot records so contract drift fails at compile time;
+            (3) <strong>React Error Boundaries</strong> wrapping routes to catch render crashes gracefully with correlation IDs;
+            (4) <strong>Route-level code splitting</strong> via <code>React.lazy()</code> + <code>Suspense</code>;
+            (5) <strong><code>Retry-After</code> countdown UX</strong> in <code>authorizedFetch()</code> / OTP buttons and <strong>CSP headers</strong> on the static host.</li>
+        </ul>
+      </section>
+
+      <!-- SECTION 10 -->
+      <section id="interviews" class="doc-section">
+        <div class="sec-header"><span class="sec-num">10</span><h2>12 Senior Full-Stack &amp; Frontend Interview Q&amp;As</h2></div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Auth &amp; XSS</span>
+          <div class="qa-q">Q1. Why keep the JWT access token in memory instead of <code>localStorage</code>? Doesn't a page refresh log the user out?</div>
+          <div class="qa-a">Any XSS payload can read <code>localStorage</code> synchronously and exfiltrate tokens permanently. Keeping <code>accessToken</code> in a module-scoped variable inside <code>authApi.js</code> hides it from global storage APIs. Page reloads don't log users out because <code>App.jsx</code> runs a silent <code>POST /api/auth/refresh</code> on boot using an <code>HttpOnly; SameSite=Strict</code> cookie, keeping the boot spinner visible until resolved so there's zero login flash.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Concurrency</span>
+          <div class="qa-q">Q2. What happens if 4 parallel dashboard API calls get <code>401</code> at the exact same millisecond when the JWT expires?</div>
+          <div class="qa-a">Without deduplication, all 4 would call <code>/api/auth/refresh</code> with the same cookie. Because <code>RefreshTokenService</code> rotates tokens and revokes the entire token family on reuse, 3 of those calls would look like an attack and wipe the user's session! FinCore prevents this with the singleton <code>refreshInFlight</code> promise in <code>restoreSession()</code> — all 4 callers await the single rotation, then retry once with the fresh JWT.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">CSRF &amp; Cookies</span>
+          <div class="qa-q">Q3. Spring Security has <code>csrf().disable()</code>, yet <code>/api/auth/refresh</code> uses a cookie. Isn't that a CSRF vulnerability?</div>
+          <div class="qa-a">It's an intentional defense-in-depth trade-off. Resource endpoints use <code>Authorization: Bearer</code> headers, which browsers never auto-attach cross-site. For the cookie-based refresh/logout endpoints, FinCore applies <code>SameSite=Strict</code> (browser blocks cross-site requests from attaching the cookie), scopes <code>path=/api/auth</code>, sets <code>HttpOnly</code>, enforces explicit CORS origins, and in HTTPS prod sets <code>fincore.cookie.secure=true</code>. Adding a custom header check or double-submit CSRF token would harden legacy browser edge cases further.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">React Internals</span>
+          <div class="qa-q">Q4. Why does <code>App.jsx</code> use an <code>active</code> boolean flag inside <code>useEffect</code>?</div>
+          <div class="qa-a">React 19 <code>StrictMode</code> mounts, unmounts, and remounts components in development to expose side-effect bugs, and async requests can also resolve after a user navigates away. The cleanup function sets <code>active = false</code> so the stale promise never calls <code>setAuthenticated</code>/<code>setChecking</code> on an unmounted tree — paired with <code>refreshInFlight</code>, both mount cycles share just one HTTP refresh call.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Networking</span>
+          <div class="qa-q">Q5. Why use Vite's <code>/api</code> proxy in dev, and what replaces it in production?</div>
+          <div class="qa-a">Vite's proxy forwards <code>/api</code> from <code>:5173</code> to <code>:8080</code>, making browser requests same-origin so <code>SameSite=Strict</code> cookies work cleanly and avoiding CORS preflights. In production, Vite isn't running — Nginx (or an API gateway/ingress) serves static files from <code>dist/</code> with SPA fallback and proxies <code>/api/</code> to Spring Boot under the same HTTPS domain.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Error Contract</span>
+          <div class="qa-q">Q6. Why did <code>LoginRateLimitInterceptor</code> manually format JSON instead of throwing <code>OtpRateLimitException</code>?</div>
+          <div class="qa-a">Spring MVC's <code>HandlerInterceptor.preHandle()</code> executes cleanly before controller invocation and can short-circuit abusive traffic cheaply, though interceptors do <em>not</em> always integrate cleanly with <code>@RestControllerAdvice</code> semantics if handled by writing directly to <code>HttpServletResponse</code>. Writing the exact <code>ApiErrorResponse</code> schema with <code>Retry-After</code> ensures <code>authApi.js</code> parses 429s identically to controller exceptions.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Security Design</span>
+          <div class="qa-q">Q7. Why hide the Unfreeze button for compliance holds if the backend already rejects the call?</div>
+          <div class="qa-a">Hiding buttons is <strong>UX</strong> (preventing frustrating dead-end clicks); rejecting in <code>AccountServiceImpl</code> is <strong>security</strong>. Never rely on UI visibility for RBAC because anyone can replay <code>PATCH /api/accounts/{id}/unfreeze</code> with DevTools or <code>curl</code>. FinCore proves the backend check independently via <code>unfreezeAccount_shouldBlockCustomerFromLiftingComplianceFreeze()</code>.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">API Security</span>
+          <div class="qa-q">Q8. How does FinCore stop user enumeration and SQL schema leakage in <code>GlobalExceptionHandler</code>?</div>
+          <div class="qa-a"><code>InvalidCredentialsException</code> always returns the exact string <code>"Invalid email or password"</code> (paired with a dummy BCrypt check on missing emails in <code>AuthService</code>). <code>DataIntegrityViolationException</code> hides Oracle constraint names behind <code>"The request conflicts with existing data"</code>. Unexpected <code>Exception</code> returns a generic 500 while logging full stack traces server-side with MDC <code>correlationId</code>.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Component Architecture</span>
+          <div class="qa-q">Q9. Why separate <code>authApi.js</code>'s <code>request()</code> from <code>authorizedFetch()</code>, and how do you prevent infinite 401 loops?</div>
+          <div class="qa-a">Pre-login endpoints (login, register, forgot-password) have no Bearer JWT and must not trigger refresh retries on bad passwords — calling <code>request()</code> keeps <code>401 Invalid credentials</code> from hitting <code>/api/auth/refresh</code>. Protected APIs use <code>authorizedFetch()</code>, which guards recursion with the <code>retried</code> flag so it attempts at most one silent refresh per failed request.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Forms &amp; UX</span>
+          <div class="qa-q">Q10. Why put <code>noValidate</code> on FinCore's forms when inputs still have <code>required</code> and <code>maxLength</code>?</div>
+          <div class="qa-a">Browser-native validation tooltips look inconsistent across browsers and block form submission before unified error banners or backend field-level <code>validationErrors</code> can render. <code>noValidate</code> keeps accessibility hints and input constraints (like <code>maxLength={72}</code> matching BCrypt) while letting React + Spring Boot deliver consistent, styled inline errors.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Testing Strategy</span>
+          <div class="qa-q">Q11. Why use private <code>CustomerStub</code> / <code>AccountTypeStub</code> classes in Mockito tests instead of adding setters to JPA entities?</div>
+          <div class="qa-a">Adding public <code>setCustomerId()</code> or <code>setTypeCode()</code> breaks encapsulation of database-generated primary keys and immutable reference data in production code. Test-local subclasses keep entity APIs strict while still returning controlled stub IDs and rates cleanly without reflection hacks.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Production Scale</span>
+          <div class="qa-q">Q12. If you joined FinCore tomorrow to harden Module 6 for 1M users, what 4 changes would you ship first?</div>
+          <div class="qa-a">(1) <strong>Testcontainers Oracle + CI concurrency/MockMvc tests</strong> so builds verify real constraints and race safety without a local DB; (2) <strong>TanStack Query + TypeScript DTOs</strong> generated from OpenAPI to eliminate stale badges (like <code>AppShell</code>'s unread count) and catch API drift at build time; (3) <strong>React Error Boundaries, accessible dialogs (focus trap/<code>Escape</code>), and live <code>Retry-After</code> countdowns</strong>; (4) <strong>Vitest + Playwright E2E</strong> covering <code>refreshInFlight</code> deduplication and critical banking journeys.</div>
+        </div>
+      </section>
+
+      <nav class="page-nav">
+        <a href="module-05-otp-notification-service.html">&larr; Module 05: OTP &amp; Real-Time Notifications</a>
+        <a href="index.html">Back to All Module Guides &rarr;</a>
+      </nav>
+    </main>
+  </div>
+</body>
+</html>
