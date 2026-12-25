@@ -1,0 +1,686 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Module 05 — OTP Engine &amp; Real-Time Email/SMS Notifications | FinCore Guides</title>
+  <link rel="stylesheet" href="guide.css" />
+</head>
+<body>
+  <div class="guide-shell">
+    <aside class="toc">
+      <a href="index.html" class="toc-brand">
+        <div class="toc-mark">F</div>
+        <div><strong>FINCORE GUIDES</strong><span>Architecture &amp; Interview Hub</span></div>
+      </a>
+      <a href="index.html" class="toc-home">&larr; Back to Handbook Hub</a>
+      <div class="toc-label">On This Page</div>
+      <a href="#s1">1. Executive Overview &amp; Context</a>
+      <a href="#s2">2. Requirement Gathering</a>
+      <a href="#s3">3. System Architecture Diagram</a>
+      <a href="#s4">4. Execution Flows (8 Purposes)</a>
+      <a href="#s5">5. Oracle Schema &amp; SQL Deep Dive</a>
+      <a href="#s6">6. REST API Contract Reference</a>
+      <a href="#s7">7. Deep Code &amp; Design Patterns</a>
+      <a href="#s8">8. Security, Ops &amp; Kafka Outbox</a>
+      <a href="#s9">9. Testing Strategy &amp; Matrix</a>
+      <a href="#s10">10. 12 Senior Interview Q&amp;As</a>
+      <div class="toc-label">All Modules</div>
+      <a href="module-01-customer-registration-profile.html">01. Customer, Registration &amp; KYC</a>
+      <a href="module-02-auth-jwt-security.html">02. Auth, JWT, RBAC &amp; Security</a>
+      <a href="module-03-bank-accounts-kyc-freeze.html">03. Bank Accounts &amp; Freeze Engine</a>
+      <a href="module-04-beneficiary-management.html">04. Beneficiary Management</a>
+      <a href="module-05-otp-notification-service.html">05. OTP &amp; Real-Time Notifications</a>
+      <a href="module-06-frontend-architecture-testing.html">06. React Architecture &amp; Testing</a>
+    </aside>
+
+    <main class="main">
+      <header class="hero">
+        <span class="hero-kicker">Module 05 &bull; Security Verification &amp; Multi-Channel Delivery</span>
+        <h1>OTP Engine &amp; Real-Time Email/SMS Notification Service</h1>
+        <p>
+          How FinCore protects high-risk banking workflows with purpose-scoped, BCrypt-hashed One-Time Passwords
+          and delivers real-time security alerts across Gmail SMTP, Twilio REST SMS, and an automatic Oracle
+          Sandbox fallback — engineered with bounded <code>@Async</code> execution, HTML XSS escaping,
+          and a clear upgrade path to Transactional Outbox + Apache Kafka.
+        </p>
+        <div class="hero-stats">
+          <div class="hero-stat"><div class="lbl">OTP Purposes</div><div class="val">8 Scoped Flows</div></div>
+          <div class="hero-stat"><div class="lbl">Rate Controls</div><div class="val">30s / 5hr / 3 tries</div></div>
+          <div class="hero-stat"><div class="lbl">Providers</div><div class="val">SMTP &bull; Twilio &bull; Sandbox</div></div>
+          <div class="hero-stat"><div class="lbl">Async Pool</div><div class="val">4 Core / 10 Max / 100 Q</div></div>
+        </div>
+      </header>
+
+      <!-- SECTION 1 -->
+      <section id="s1" class="doc-section">
+        <div class="sec-header"><span class="sec-num">1</span><h2>Executive Overview &amp; Real-World Banking Context</h2></div>
+        <p>
+          In digital banking, a compromised password must never be enough to move money, unfreeze an account,
+          add a payee, or hijack a customer's registered email or mobile number. Every modern bank pairs
+          <strong>step-up One-Time Password (OTP) verification</strong> with <strong>multi-channel real-time alerting</strong>
+          (Email and SMS) so customers can both authorize sensitive actions and immediately spot unauthorized ones.
+        </p>
+        <p>
+          In FinCore, this capability lives in two tightly coordinated domain packages under <code>src/main/java/com/fincore/</code>:
+        </p>
+        <ul>
+          <li><strong><code>otp</code> package (12 classes):</strong> Owns cryptographic 6-digit OTP generation, BCrypt hashing, rate limiting, expiry, brute-force lockouts, two-stage verification/consumption, and the legacy-compatible sandbox inbox.</li>
+          <li><strong><code>notification</code> package (13 classes):</strong> Owns the Strategy-pattern provider abstraction, branded HTML email templating, customer opt-in/opt-out preferences, persistent delivery auditing (<code>NOTIFICATIONS</code>), read/unread state, and bounded asynchronous dispatch via <code>AsyncConfig.notificationExecutor</code>.</li>
+        </ul>
+
+        <div class="card-grid-3">
+          <div class="info-card purple">
+            <h4>Why Gmail SMTP?</h4>
+            <p>Zero-cost, real-world TLS email delivery on <code>smtp.gmail.com:587</code> (STARTTLS) using a 16-character Gmail App Password. Gives authentic multipart (plain-text + HTML) inbox testing without paid SendGrid/SES plans.</p>
+          </div>
+          <div class="info-card blue">
+            <h4>Why Twilio REST (No SDK)?</h4>
+            <p>Twilio exposes a simple form-encoded HTTPS API. Using Java 17's built-in <code>HttpClient</code> with 5s connect / 8s request timeouts avoids pulling in a heavy third-party SDK jar while giving full control over error parsing.</p>
+          </div>
+          <div class="info-card amber">
+            <h4>Why Sandbox Fallback?</h4>
+            <p>Fresh clones, CI runners, and demos often lack live SMTP/Twilio keys. <code>NotificationService</code> automatically falls back to Oracle <code>SANDBOX_NOTIFICATIONS</code> so every OTP workflow still completes end-to-end with zero crashes.</p>
+          </div>
+        </div>
+
+        <div class="callout warn">
+          <strong>Real Operational Lesson — Twilio Trial Error <code>[572006]</code>:</strong>
+          During live SMS testing on a Twilio Free Trial account, outbound custom OTP SMS messages were rejected by Twilio
+          with HTTP 4xx and JSON error code <strong><code>[572006]</code></strong> (Twilio Trial restricts custom SMS message bodies
+          and unverified destination numbers). Because <code>TwilioSmsProvider.extractTwilioError()</code> parses both
+          <code>"code"</code> and <code>"message"</code> from the JSON error payload, the exact failure surfaced cleanly in
+          <code>NOTIFICATIONS.ERROR_MESSAGE</code> and the React Notification Center. As a result,
+          <code>application.properties</code> intentionally pins <code>fincore.notification.sms.provider=SANDBOX</code> until
+          the Twilio account is upgraded, while email stays env-var driven via <code>${FINCORE_EMAIL_PROVIDER:SANDBOX}</code>.
+        </div>
+      </section>
+
+      <!-- SECTION 2 -->
+      <section id="s2" class="doc-section">
+        <div class="sec-header"><span class="sec-num">2</span><h2>Requirement Gathering</h2></div>
+        <p>Before writing entities or controllers, banking security and messaging requirements were separated into four buckets:</p>
+
+        <div class="card-grid">
+          <div class="info-card blue">
+            <h4>Functional Requirements</h4>
+            <ul>
+              <li>Generate and verify 6-digit OTPs scoped to <strong>8 distinct banking purposes</strong> so a code issued for one flow cannot be replayed in another.</li>
+              <li>Support both <strong>two-step</strong> flows (KYC: verify OTP first, consume on account creation) and <strong>single-step atomic</strong> flows (login, reset, unfreeze, beneficiary, profile changes).</li>
+              <li>Deliver OTPs across Email and SMS, and alerts across customer-selected channels (<code>EMAIL</code> / <code>SMS</code>).</li>
+              <li>Provide a Notification Center UI with delivery KPIs, channel filter (<code>ALL</code>/<code>EMAIL</code>/<code>SMS</code>), mark-read / mark-all-read, preference toggles, and live test dispatch.</li>
+              <li>Show an unread bell badge count in <code>AppShell</code> across all protected pages.</li>
+              <li>Provide an in-app Sandbox Inbox (<code>/api/otp/sandbox-inbox</code> and gated pre-login <code>/api/auth/sandbox-inbox</code>) for local development and demos.</li>
+            </ul>
+          </div>
+          <div class="info-card green">
+            <h4>Non-Functional Requirements</h4>
+            <ul>
+              <li><strong>Non-blocking latency:</strong> Slow SMTP handshakes (1–4s) or Twilio HTTP calls (up to 8s timeout) must never stall HTTP login, registration, or freeze endpoints.</li>
+              <li><strong>Bounded concurrency:</strong> External provider slowdowns must not cause unbounded thread growth or OOM crashes (bounded <code>ThreadPoolTaskExecutor</code>).</li>
+              <li><strong>Graceful degradation:</strong> Missing credentials or bean auto-config must never prevent Spring Boot from starting (<code>ObjectProvider&lt;JavaMailSender&gt;</code> + Sandbox fallback).</li>
+              <li><strong>Observability &amp; auditability:</strong> Every dispatch leaves a <code>PENDING → SENT/FAILED</code> row with <code>PROVIDER_MSG_ID</code>, <code>RETRY_COUNT</code>, and truncated <code>ERROR_MESSAGE</code>.</li>
+              <li><strong>Fast queries:</strong> Composite Oracle indexes for hourly rate-limit counting, inbox sorting, unread counts, and future retry polling.</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="card-grid">
+          <div class="info-card red">
+            <h4>Security Requirements</h4>
+            <ul>
+              <li>CSPRNG codes via <code>SecureRandom</code> (never <code>Math.random()</code> or <code>java.util.Random</code>).</li>
+              <li><strong>Zero plaintext OTP persistence:</strong> Store only BCrypt hash in <code>OTP_VERIFICATIONS.OTP_HASH</code>; store only a masked summary in <code>NOTIFICATIONS.DISPLAY_MESSAGE</code>.</li>
+              <li>Constant-time hash comparison via <code>PasswordEncoder.matches()</code> to prevent timing side-channels.</li>
+              <li>Abuse protection: <strong>30s resend cooldown</strong>, <strong>5 OTPs/hour/purpose DB cap</strong>, <strong>5-minute TTL</strong>, and <strong>3 max attempts</strong>.</li>
+              <li>Mask PII (<code>t***@example.com</code>, <code>XXXXXX3210</code>) in logs and API responses.</li>
+              <li>Escape all dynamic text in HTML emails to prevent email-client XSS / HTML injection.</li>
+              <li>JWT-subject ownership scoping on every authenticated endpoint (zero IDOR).</li>
+            </ul>
+          </div>
+          <div class="info-card amber">
+            <h4>Mandatory OTP vs Optional Alert Preferences</h4>
+            <p>A critical regulatory and UX distinction enforced in <code>NotificationService.isAllowed()</code>:</p>
+            <table>
+              <thead><tr><th>Event Type</th><th>Email Default</th><th>SMS Default</th><th>Can Opt Out?</th></tr></thead>
+              <tbody>
+                <tr><td><code>OTP</code></td><td>Always ON</td><td>Always ON</td><td><strong>NO (Mandatory)</strong></td></tr>
+                <tr><td><code>TEST</code></td><td>On-demand</td><td>On-demand</td><td><strong>NO (User-triggered)</strong></td></tr>
+                <tr><td><code>SECURITY_ALERT</code></td><td><code>1</code> (ON)</td><td><code>0</code> (OFF)</td><td>Yes</td></tr>
+                <tr><td><code>ACCOUNT_ALERT</code></td><td><code>1</code> (ON)</td><td><code>1</code> (ON)</td><td>Yes</td></tr>
+                <tr><td><code>TXN_ALERT</code></td><td><code>1</code> (ON)</td><td><code>1</code> (ON)</td><td>Yes</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 3 -->
+      <section id="s3" class="doc-section">
+        <div class="sec-header"><span class="sec-num">3</span><h2>System Architecture Diagram</h2></div>
+        <p>
+          FinCore isolates OTP security logic from transport delivery behind a clean Strategy boundary. Five callers invoke
+          <code>OtpService</code>; outbound traffic crosses an asynchronous thread-pool boundary into <code>NotificationService</code>,
+          which resolves the active <code>NotificationProvider</code> strategy per channel and writes audit state to Oracle 23ai.
+        </p>
+
+        <div class="flow-diagram">
+          <div class="flow-row">
+            <div class="flow-box api">
+              <strong>Callers (5 Entry Points)</strong>
+              <span>AuthService &bull; CustomerService<br/>AccountServiceImpl &bull; BeneficiaryServiceImpl<br/>OtpController (/api/otp/**)</span>
+            </div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box sec">
+              <strong>OtpService</strong>
+              <span>SecureRandom &bull; BCrypt<br/>30s Cooldown &bull; 5/hr Cap<br/>3 Tries &bull; 5-min Expiry</span>
+            </div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box svc">
+              <strong>NotificationService</strong>
+              <span>@Async("notificationExecutor")<br/>4 core / 10 max / 100 queue<br/>Pref Filter &bull; Pending Audit</span>
+            </div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box svc">
+              <strong>NotificationProvider</strong>
+              <span>Strategy Interface<br/>(isConfigured + send)<br/>DeliveryResult record</span>
+            </div>
+          </div>
+          <div class="flow-row" style="margin-top:0.85rem; justify-content: flex-start;">
+            <div class="flow-box ui">
+              <strong>React Frontend</strong>
+              <span>NotificationsPage.jsx<br/>AppShell.jsx (unread bell)<br/>otpApi / notificationApi</span>
+            </div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box api">
+              <strong>NotificationController</strong>
+              <span>/api/notifications/**<br/>@PreAuthorize CUSTOMER<br/>Summary / Prefs / Test</span>
+            </div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box db">
+              <strong>Oracle 23ai (FREEPDB1)</strong>
+              <span>OTP_VERIFICATIONS<br/>NOTIFICATIONS<br/>NOTIFICATION_PREFERENCES<br/>SANDBOX_NOTIFICATIONS</span>
+            </div>
+            <div class="flow-arrow">&larr;</div>
+            <div class="flow-box sec">
+              <strong>3 Concrete Providers</strong>
+              <span>SmtpEmailProvider (HTML)<br/>TwilioSmsProvider (HTTP)<br/>SandboxNotificationProvider</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout tip">
+          <strong>Important Transaction Boundary:</strong> When <code>OtpService.sendOtpToDestination()</code> commits,
+          the <code>OTP_VERIFICATIONS</code> row is persisted on the HTTP thread, and <code>notificationService.dispatchOtpAsync(...)</code>
+          is handed off to a <code>fincore-notif-*</code> worker thread. Inside that worker, <code>dispatchSingle()</code> calls
+          <code>recordRepository.save(record)</code> <em>twice</em> without wrapping the external HTTP/SMTP call in a long-lived
+          <code>@Transactional</code> method — so the <code>PENDING</code> row is committed before network I/O begins, and HikariCP
+          connections are never starved if Gmail or Twilio stalls.
+        </div>
+      </section>
+
+      <!-- SECTION 4 -->
+      <section id="s4" class="doc-section">
+        <div class="sec-header"><span class="sec-num">4</span><h2>Complete Execution Flows (Previous &rarr; Current &rarr; Next)</h2></div>
+
+        <h3>4.1 End-to-End OTP Send &rarr; Verify &rarr; Consume Flow</h3>
+        <div class="flow-diagram">
+          <div class="flow-row">
+            <div class="flow-box ui"><strong>1. Previous</strong><span>User triggers action in UI or public auth endpoint</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box sec"><strong>2. Rate Check</strong><span>30s cooldown &amp; 5/hr DB count (429 Retry-After)</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box db"><strong>3. Save Hash</strong><span>BCrypt(rawOtp) saved to OTP_VERIFICATIONS</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box svc"><strong>4. Async Dispatch</strong><span>Raw code to provider; masked msg to NOTIFICATIONS</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box sec"><strong>5. Verify/Consume</strong><span>matches() + attempts++ &rarr; verifiedAt &rarr; usedAt</span></div>
+          </div>
+        </div>
+
+        <ol>
+          <li><strong>Previous:</strong> Either an authenticated customer calls <code>/api/otp/**</code> (JWT subject), or a domain service (<code>AuthService</code>, <code>CustomerService</code>, <code>BeneficiaryServiceImpl</code>, <code>AccountServiceImpl</code>) invokes the typed wrapper method on <code>OtpService</code>.</li>
+          <li><strong>Current (Send):</strong> Checks <code>findTopByCustomerIdAndPurposeOrderByCreatedAtDesc</code> (throws <code>OtpRateLimitException</code> with exact wait seconds if &lt; 30s) and <code>countByCustomerIdAndPurposeAndCreatedAtAfter</code> (throws <code>OtpRateLimitException(..., 3600)</code> if &ge; 5 in last hour). Generates <code>String.format("%06d", SECURE_RANDOM.nextInt(1_000_000))</code>, hashes with BCrypt, saves <code>OTP_VERIFICATIONS</code> with <code>expiresAt = now + 300s</code>.</li>
+          <li><strong>Current (Dispatch):</strong> Passes <code>deliveryBody</code> (contains raw code) and <code>maskedHistoryMsg</code> (generic description without the code) to <code>notificationService.dispatchOtpAsync(...)</code>. Returns <code>OtpSendResponse(otpId, maskedDestination, 300, message)</code> immediately.</li>
+          <li><strong>Current (Verify):</strong> Loads row scoped by <code>(otpId, customerId, purpose)</code>. Rejects if <code>usedAt != null</code>, <code>expiresAt.isBefore(now)</code>, or <code>attempts &gt;= maxAttempts</code>. On mismatch, increments <code>attempts</code> and throws <code>OtpException</code> with remaining tries. On match, stamps <code>verifiedAt</code>.</li>
+          <li><strong>Next (Consume):</strong> Stamps <code>usedAt = now</code> so replay is impossible. Two-step KYC calls <code>verifyKycOtp</code> first and <code>AccountServiceImpl</code> calls <code>consumeVerifiedKycOtp</code> later when creating the bank account. Single-step flows call <code>verifyAndConsumeOtp</code> or <code>verifyAndConsumeOtpReturnDestination</code> in one transaction.</li>
+        </ol>
+
+        <h3>4.2 All 8 Purpose-Scoped OTP Flows</h3>
+        <table>
+          <thead><tr><th>Purpose Constant</th><th>Caller / Trigger</th><th>Destination Strategy</th><th>Verification Pattern</th></tr></thead>
+          <tbody>
+            <tr><td><code>ACCOUNT_KYC</code></td><td><code>OtpController.sendKycOtp</code> &rarr; <code>AccountServiceImpl</code></td><td>Customer email + SMS</td><td><strong>Two-step:</strong> <code>verifyKycOtp</code> then <code>consumeVerifiedKycOtp</code></td></tr>
+            <tr><td><code>REGISTER_EMAIL_VERIFY</code></td><td><code>CustomerService</code> (register) &amp; <code>AuthService</code> (resend)</td><td>Customer email + SMS</td><td>Single-step <code>verifyAndConsumeOtp</code> on <code>/verify-registration</code></td></tr>
+            <tr><td><code>PASSWORD_RESET</code></td><td><code>AuthService.forgotPassword</code> &rarr; <code>resetPassword</code></td><td>Customer email + SMS</td><td>Single-step <code>verifyAndConsumeOtp</code>; unlocks account</td></tr>
+            <tr><td><code>BENEFICIARY_ADD</code></td><td><code>BeneficiaryServiceImpl</code> &amp; <code>OtpController.sendBeneficiaryOtp</code></td><td>Customer email + SMS</td><td>Single-step <code>verifyAndConsumeOtp</code> activates payee</td></tr>
+            <tr><td><code>ACCOUNT_UNFREEZE</code></td><td><code>OtpController.sendUnfreezeOtp</code> &rarr; <code>AccountServiceImpl</code></td><td>Customer email + SMS</td><td>Single-step <code>verifyAndConsumeOtp</code> lifts customer freeze</td></tr>
+            <tr><td><code>LOGIN_OTP</code></td><td><code>AuthService.sendLoginOtp</code> &rarr; <code>authenticateWithOtp</code></td><td>Customer email + SMS</td><td>Single-step <code>verifyAndConsumeOtp</code> issues JWT + cookie</td></tr>
+            <tr><td><code>PROFILE_EMAIL_CHANGE</code></td><td><code>CustomerService</code> (2-step email update)</td><td><strong>New email only</strong> (<code>smsDestination = null</code>)</td><td><code>verifyAndConsumeOtpReturnDestination</code> prevents step-2 swap</td></tr>
+            <tr><td><code>PROFILE_MOBILE_CHANGE</code></td><td><code>CustomerService</code> (2-step mobile update)</td><td>Customer email + <strong>new mobile</strong> (<code>storedDestination = newMobile</code>)</td><td><code>verifyAndConsumeOtpReturnDestination</code> commits verified phone</td></tr>
+          </tbody>
+        </table>
+
+        <h3>4.3 Alert Preference Filtering, Test Dispatch &amp; Unread Bell Count</h3>
+        <ul>
+          <li><strong>Preference Filtering (<code>dispatchAlertAsync</code>):</strong> <code>OtpService.recordSecurityAlert()</code> classifies subjects containing <code>"account"</code> (case-insensitive) as <code>ACCOUNT_ALERT</code> and all others as <code>SECURITY_ALERT</code>. <code>NotificationService.dispatchAlertAsync()</code> loads (or lazily inserts) the customer's <code>NOTIFICATION_PREFERENCES</code> row and checks <code>isAllowed(prefs, channel, eventType)</code> before dispatching each channel. Mandatory <code>OTP</code> and user-triggered <code>TEST</code> events always bypass opt-out.</li>
+          <li><strong>Live Test Dispatch (<code>POST /api/notifications/test</code>):</strong> Runs <strong>synchronously</strong> (not <code>@Async</code>) on purpose so <code>NotificationsPage.jsx</code> immediately receives the exact <code>NotificationResponse</code> (<code>provider</code>, <code>status</code>, <code>providerMessageId</code>, or <code>errorMessage</code>) and warns clearly if it hit <code>SANDBOX</code> instead of live SMTP/Twilio.</li>
+          <li><strong>Unread Bell Count (<code>AppShell.jsx</code>):</strong> On mount and whenever the page <code>title</code> changes (route navigation), <code>AppShell</code> calls <code>GET /api/notifications/unread-count</code> (a lightweight <code>Map.of("unreadCount", ...)</code> backed by <code>IDX_NOTIF_CUST_UNREAD</code>) and displays the badge on both the sidebar nav item (capped at <code>99+</code>) and topbar bell icon.</li>
+        </ul>
+      </section>
+
+      <!-- SECTION 5 -->
+      <section id="s5" class="doc-section">
+        <div class="sec-header"><span class="sec-num">5</span><h2>Oracle Database Design &amp; SQL Deep Dive</h2></div>
+        <p>
+          Four Oracle 23ai tables (across <code>module3_otp_kyc.sql</code>, <code>module1_profile_kyc.sql</code>, and
+          <code>module11_notifications.sql</code>) back this module. Every boolean uses Oracle's <code>NUMBER(1)</code>
+          with explicit <code>CHECK (... IN (0, 1))</code> constraints, and every child table enforces foreign-key integrity
+          against <code>CUSTOMERS(CUSTOMER_ID)</code>.
+        </p>
+
+        <table>
+          <thead><tr><th>Table</th><th>Key Columns &amp; Constraints</th><th>Indexes &amp; Purpose</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><code>OTP_VERIFICATIONS</code><br/><span class="badge badge-get">module3_otp_kyc.sql</span></td>
+              <td><code>OTP_ID</code> (identity PK), <code>CUSTOMER_ID</code> (FK), <code>PURPOSE VARCHAR2(40)</code>, <code>OTP_HASH VARCHAR2(255)</code>, <code>DESTINATION</code>, <code>EXPIRES_AT</code>, <code>ATTEMPTS</code> (default 0), <code>MAX_ATTEMPTS</code> (default 3), <code>VERIFIED_AT</code>, <code>USED_AT</code>, <code>CHK_OTP_ATTEMPTS</code></td>
+              <td><code>IDX_OTP_CUST_PURPOSE (CUSTOMER_ID, PURPOSE)</code><br/><code>IDX_OTP_RATE_LIMIT (CUSTOMER_ID, PURPOSE, CREATED_AT)</code> (in <code>module1_profile_kyc.sql</code>)</td>
+            </tr>
+            <tr>
+              <td><code>SANDBOX_NOTIFICATIONS</code><br/><span class="badge badge-get">module3_otp_kyc.sql</span></td>
+              <td><code>NOTIFICATION_ID</code> (identity PK), <code>CUSTOMER_ID</code> (FK), <code>CHANNEL</code>, <code>RECIPIENT</code>, <code>SUBJECT</code>, <code>BODY VARCHAR2(500)</code>, <code>CREATED_AT</code></td>
+              <td><code>IDX_SANDBOX_NOTIF_CUST (CUSTOMER_ID, CREATED_AT DESC)</code> — powers top-10 newest-first inbox query</td>
+            </tr>
+            <tr>
+              <td><code>NOTIFICATIONS</code><br/><span class="badge badge-post">module11_notifications.sql</span></td>
+              <td><code>NOTIFICATION_ID</code> (PK), <code>CHANNEL CHECK ('EMAIL','SMS')</code>, <code>EVENT_TYPE</code>, <code>PROVIDER</code>, <code>DISPLAY_MESSAGE</code> (masked), <code>STATUS CHECK ('PENDING','SENT','FAILED','SKIPPED')</code>, <code>IS_READ CHECK (0,1)</code>, <code>RETRY_COUNT</code>, <code>MAX_RETRIES</code> (3), <code>PROVIDER_MSG_ID</code>, <code>ERROR_MESSAGE</code>, <code>SENT_AT</code>, <code>READ_AT</code></td>
+              <td><code>IDX_NOTIF_CUST_CREATED (CUSTOMER_ID, CREATED_AT DESC)</code><br/><code>IDX_NOTIF_CUST_UNREAD (CUSTOMER_ID, IS_READ)</code><br/><code>IDX_NOTIF_STATUS_RETRY (STATUS, RETRY_COUNT)</code></td>
+            </tr>
+            <tr>
+              <td><code>NOTIFICATION_PREFERENCES</code><br/><span class="badge badge-put">module11_notifications.sql</span></td>
+              <td><code>CUSTOMER_ID</code> (PK &amp; FK — 1:1 with <code>CUSTOMERS</code>), 6 <code>NUMBER(1)</code> flags with <code>CHECK IN (0,1)</code>: <code>EMAIL_LOGIN_ALERTS=1</code>, <code>SMS_LOGIN_ALERTS=0</code>, <code>EMAIL_ACCT_ALERTS=1</code>, <code>SMS_ACCT_ALERTS=1</code>, <code>EMAIL_TXN_ALERTS=1</code>, <code>SMS_TXN_ALERTS=1</code>, <code>UPDATED_AT</code></td>
+              <td>Primary key lookup by <code>CUSTOMER_ID</code> — zero secondary indexes needed</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <pre><code>-- Composite index specifically covering the 5-OTPs/hour rate-limit COUNT query
+-- (from src/main/resources/db/module1_profile_kyc.sql)
+CREATE INDEX IDX_OTP_RATE_LIMIT ON OTP_VERIFICATIONS (CUSTOMER_ID, PURPOSE, CREATED_AT);
+
+-- Inbox history, unread badge count, and future retry-scheduler polling indexes
+-- (from src/main/resources/db/module11_notifications.sql)
+CREATE INDEX IDX_NOTIF_CUST_CREATED ON NOTIFICATIONS (CUSTOMER_ID, CREATED_AT DESC);
+CREATE INDEX IDX_NOTIF_CUST_UNREAD  ON NOTIFICATIONS (CUSTOMER_ID, IS_READ);
+CREATE INDEX IDX_NOTIF_STATUS_RETRY ON NOTIFICATIONS (STATUS, RETRY_COUNT);
+
+-- Bulk mark-all-read in NotificationRecordRepository (single SQL UPDATE, zero N+1)
+@Modifying
+@Query("UPDATE NotificationRecord n SET n.read = 1, n.readAt = :now " +
+       "WHERE n.customerId = :customerId AND n.read = 0")
+int markAllRead(@Param("customerId") Long customerId, @Param("now") LocalDateTime now);</code></pre>
+
+        <div class="callout">
+          <strong>Schema Evolution Note:</strong> Notice <code>IDX_NOTIF_STATUS_RETRY (STATUS, RETRY_COUNT)</code> and
+          <code>MAX_RETRIES = 3</code> are already modeled in Oracle, alongside <code>@EnableScheduling</code> on <code>AsyncConfig</code>,
+          making it straightforward to add a background retry sweeper or Outbox publisher later without altering the table!
+          Also note that <code>OTP_VERIFICATIONS.OTP_ID</code> is referenced by <code>BENEFICIARIES.OTP_ID</code>
+          (<code>FK_BENEF_OTP</code> in <code>module4_beneficiaries.sql</code>) for end-to-end auditability.
+        </div>
+      </section>
+
+      <!-- SECTION 6 -->
+      <section id="s6" class="doc-section">
+        <div class="sec-header"><span class="sec-num">6</span><h2>Complete REST API Contract Reference</h2></div>
+        <p>
+          All endpoints below require a valid JWT with <code>ROLE_CUSTOMER</code> (class-level
+          <code>@PreAuthorize("hasRole('CUSTOMER')")</code>) and extract the caller identity strictly from
+          <code>jwt.getSubject()</code>. Pre-login OTP endpoints (<code>/api/auth/login/otp/*</code>,
+          <code>/api/auth/verify-registration</code>, <code>/api/auth/forgot-password</code>,
+          <code>/api/auth/reset-password</code>, and property-gated <code>/api/auth/sandbox-inbox</code>) live on
+          <code>AuthController</code> because no JWT exists yet.
+        </p>
+
+        <h3>6.1 OTP Endpoints (<code>OtpController</code> — <code>/api/otp</code>)</h3>
+        <table>
+          <thead><tr><th>Method</th><th>Endpoint</th><th>Request Body</th><th>Response DTO</th><th>Errors</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><span class="badge badge-post">POST</span></td>
+              <td><code>/api/otp/kyc/send</code></td>
+              <td><em>None</em> (JWT subject)</td>
+              <td><code>OtpSendResponse</code><br/><code>{ otpId, maskedDestination, expiresInSeconds: 300, message }</code></td>
+              <td><code>400</code> OtpException<br/><code>429</code> + <code>Retry-After</code></td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-post">POST</span></td>
+              <td><code>/api/otp/kyc/verify</code></td>
+              <td><code>OtpVerifyRequest</code><br/><code>{ otpId (NotNull), otpCode (^[0-9]{6}$) }</code></td>
+              <td><code>OtpVerifyResponse</code><br/><code>{ otpId, verified: true, message }</code></td>
+              <td><code>400</code> invalid/expired/used/max attempts</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-post">POST</span></td>
+              <td><code>/api/otp/beneficiary/send</code></td>
+              <td><em>None</em></td>
+              <td><code>OtpSendResponse</code></td>
+              <td><code>429</code> + <code>Retry-After</code></td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-post">POST</span></td>
+              <td><code>/api/otp/unfreeze/send</code></td>
+              <td><em>None</em></td>
+              <td><code>OtpSendResponse</code></td>
+              <td><code>429</code> + <code>Retry-After</code></td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-get">GET</span></td>
+              <td><code>/api/otp/sandbox-inbox</code></td>
+              <td><em>None</em></td>
+              <td><code>List&lt;SandboxNotificationResponse&gt;</code> (top 10 newest)</td>
+              <td><code>401</code> if unauthenticated</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h3>6.2 Notification Center Endpoints (<code>NotificationController</code> — <code>/api/notifications</code>)</h3>
+        <table>
+          <thead><tr><th>Method</th><th>Endpoint</th><th>Request / Params</th><th>Response Shape</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><span class="badge badge-get">GET</span></td>
+              <td><code>/api/notifications?channel=ALL</code></td>
+              <td>Query param: <code>ALL</code> (default), <code>EMAIL</code>, or <code>SMS</code></td>
+              <td><code>NotificationSummaryResponse</code> (top 50 rows, KPI counts, active providers, live-config booleans)</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-get">GET</span></td>
+              <td><code>/api/notifications/unread-count</code></td>
+              <td><em>None</em></td>
+              <td><code>{ "unreadCount": 3 }</code></td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-patch">PATCH</span></td>
+              <td><code>/api/notifications/{notificationId}/read</code></td>
+              <td>Path var: <code>notificationId</code></td>
+              <td><code>NotificationResponse</code> (ownership-scoped; 400 if not found)</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-patch">PATCH</span></td>
+              <td><code>/api/notifications/read-all</code></td>
+              <td><em>None</em></td>
+              <td><code>{ "updated": 5 }</code> (single bulk SQL UPDATE)</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-get">GET</span></td>
+              <td><code>/api/notifications/preferences</code></td>
+              <td><em>None</em> (lazily initializes defaults)</td>
+              <td><code>NotificationPreferencesResponse</code> (6 boolean toggles)</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-put">PUT</span></td>
+              <td><code>/api/notifications/preferences</code></td>
+              <td><code>UpdatePreferencesRequest</code> (6 booleans)</td>
+              <td><code>NotificationPreferencesResponse</code></td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-post">POST</span></td>
+              <td><code>/api/notifications/test</code></td>
+              <td><code>TestNotificationRequest</code><br/><code>{ channel: "^(EMAIL|SMS)$" }</code></td>
+              <td><code>NotificationResponse</code> (synchronous delivery result)</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- SECTION 7 -->
+      <section id="s7" class="doc-section">
+        <div class="sec-header"><span class="sec-num">7</span><h2>Deep Code &amp; Concept Breakdown</h2></div>
+
+        <div class="card-grid">
+          <div class="info-card purple">
+            <h4>1. Strategy Pattern (<code>NotificationProvider</code>)</h4>
+            <p><code>SmtpEmailProvider</code>, <code>TwilioSmsProvider</code>, and <code>SandboxNotificationProvider</code> share a uniform contract returning an immutable <code>DeliveryResult(success, provider, providerMessageId, errorMessage)</code>. Adding AWS SES or MSG91 later requires zero changes to <code>OtpService</code> or audit persistence — only a new provider implementation and mode branch in <code>NotificationService</code>.</p>
+          </div>
+          <div class="info-card red">
+            <h4>2. <code>SecureRandom</code> + BCrypt + Masked History</h4>
+            <p>OTPs use <code>SecureRandom.nextInt(1_000_000)</code> zero-padded to 6 digits and BCrypt-hashed before saving. Crucially, the raw code is sent <strong>only</strong> to the outbound delivery body; <code>NOTIFICATIONS.DISPLAY_MESSAGE</code> stores only <em>"One-time verification code sent for &lt;PURPOSE&gt; (valid for 5 minutes)."</em> so even an admin reading the inbox table cannot hijack an active OTP.</p>
+          </div>
+        </div>
+
+        <pre><code>// OtpService.java — rate limits, CSPRNG, BCrypt hashing, and masked history separation
+String rawOtp = String.format("%06d", SECURE_RANDOM.nextInt(1_000_000));
+String storedDestination = PURPOSE_PROFILE_MOBILE_CHANGE.equals(purpose)
+        ? smsDestination : emailDestination;
+
+OtpVerification otp = new OtpVerification();
+otp.setCustomerId(customerId);
+otp.setPurpose(purpose);
+otp.setOtpHash(passwordEncoder.encode(rawOtp));
+otp.setDestination(storedDestination);
+otp.setExpiresAt(now.plusSeconds(EXPIRY_SECONDS)); // 300s
+OtpVerification saved = otpRepository.save(otp);
+
+String deliveryBody = String.format(bodyTemplate, rawOtp);
+String maskedHistoryMsg = "One-time verification code sent for " + purpose + " (valid for 5 minutes).";
+notificationService.dispatchOtpAsync(
+        customerId, emailDestination, smsDestination, subject, deliveryBody, maskedHistoryMsg);</code></pre>
+
+        <h3>7.1 Rate Limits, Cooldown &amp; Attempt Cap</h3>
+        <ul>
+          <li><strong>30-second cooldown:</strong> Queries the latest OTP for <code>(customerId, purpose)</code> and computes <code>Duration.between(latest.getCreatedAt(), now).getSeconds()</code>. Throws <code>OtpRateLimitException</code> with the exact remaining wait seconds, mapped by <code>GlobalExceptionHandler</code> to HTTP <strong><code>429 Too Many Requests</code></strong> + <code>Retry-After</code> header.</li>
+          <li><strong>5 OTPs/hour/purpose DB cap:</strong> Uses <code>countByCustomerIdAndPurposeAndCreatedAtAfter</code> backed by <code>IDX_OTP_RATE_LIMIT</code>. Unlike in-memory counters, this survives JVM restarts and works across multiple backend pods.</li>
+          <li><strong>3-attempt cap:</strong> Prevents brute-forcing a 6-digit space (1,000,000 possibilities) — an attacker gets only 3 guesses per OTP (0.0003% chance per code, ~0.0015% per hour).</li>
+        </ul>
+
+        <h3>7.2 Bounded <code>@Async</code> Executor (<code>AsyncConfig.java</code>)</h3>
+        <pre><code>@Bean(name = "notificationExecutor")
+public Executor notificationExecutor() {
+    ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+    executor.setCorePoolSize(4);     // Always warm for fast OTP dispatch
+    executor.setMaxPoolSize(10);     // Burst capacity when SMTP/Twilio slows down
+    executor.setQueueCapacity(100);  // Backpressure cap prevents OOM under floods
+    executor.setThreadNamePrefix("fincore-notif-");
+    executor.initialize();
+    return executor;
+}</code></pre>
+
+        <h3>7.3 XSS-Safe HTML Email Builder &amp; Safe Provider Injection</h3>
+        <ul>
+          <li><strong><code>EmailTemplateBuilder.escapeHtml()</code>:</strong> Escapes <code>&amp;</code>, <code>&lt;</code>, <code>&gt;</code>, and <code>"</code> on <em>every</em> dynamic string (<code>subject</code>, <code>messageBody</code>, <code>eventType</code>) before interpolating into the inline-styled table layout — blocking HTML injection and phishing links inside mail clients.</li>
+          <li><strong><code>ObjectProvider&lt;JavaMailSender&gt;</code> (<code>SmtpEmailProvider</code>):</strong> Avoids hard constructor failure when Spring Mail auto-configuration is absent or unconfigured (e.g., sliced tests or minimal deployments). <code>isConfigured()</code> verifies both bean availability and non-blank credentials.</li>
+          <li><strong>Java 17 <code>HttpClient</code> Twilio Call (<code>TwilioSmsProvider</code>):</strong> Builds a <code>Basic</code> auth header, normalizes Indian/local phone numbers with <code>defaultCountryCode</code> (<code>+91</code>), enforces <code>5s</code> connect + <code>8s</code> request timeouts, and extracts <code>sid</code> or <code>[code] message</code> via compiled regexes (<code>SID_PATTERN</code>, <code>ERR_CODE_PATTERN</code>, <code>ERR_MSG_PATTERN</code>) with zero extra SDK jar.</li>
+        </ul>
+
+        <pre><code>// TwilioSmsProvider.java — zero-dependency JSON error parser that surfaced [572006]
+private String extractTwilioError(String json) {
+    if (json == null || json.isBlank()) return "";
+    Matcher codeMatcher = ERR_CODE_PATTERN.matcher(json);
+    Matcher msgMatcher  = ERR_MSG_PATTERN.matcher(json);
+    String code = codeMatcher.find() ? codeMatcher.group(1) : "";
+    String msg  = msgMatcher.find()  ? msgMatcher.group(1)  : "";
+    if (!code.isEmpty() && !msg.isEmpty()) {
+        return truncate("[" + code + "] " + msg, 350);
+    }
+    return truncate(!msg.isEmpty() ? msg : json, 350);
+}</code></pre>
+      </section>
+
+      <!-- SECTION 8 -->
+      <section id="s8" class="doc-section">
+        <div class="sec-header"><span class="sec-num">8</span><h2>Security, Operational Lessons &amp; Kafka Outbox Evolution</h2></div>
+
+        <div class="callout sec">
+          <strong>Why In-Process <code>@Async</code> Is Not Durable Enough for Tier-1 Banking:</strong>
+          If the JVM crashes, redeploys, or is killed by Kubernetes right after <code>otpRepository.save()</code> commits
+          but before the <code>fincore-notif-*</code> thread finishes sending, the queued Runnable in the 100-item in-memory
+          queue is <strong>permanently lost</strong>. Likewise, if SMTP hits a transient 5-second blip, FinCore records
+          <code>STATUS='FAILED'</code> and <code>RETRY_COUNT=1</code> — there is no automatic exponential-backoff retry worker yet.
+        </div>
+
+        <h3>8.1 Target Production Architecture: Transactional Outbox + Apache Kafka + DLQ</h3>
+        <div class="flow-diagram">
+          <div class="flow-row">
+            <div class="flow-box svc"><strong>Domain @Transactional</strong><span>Writes OTP/Business row<br/>+ OUTBOX_EVENTS row<br/>in SAME Oracle TX</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box db"><strong>CDC / Outbox Poller</strong><span>Debezium or @Scheduled<br/>SKIP LOCKED batch<br/>marks PUBLISHED</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box api"><strong>Apache Kafka Topic</strong><span>fincore.notifications<br/>partitioned by customerId<br/>at-least-once delivery</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box svc"><strong>Notification Consumer</strong><span>Idempotency key check<br/>Retry topics (10s/1m/5m)<br/>&rarr; DLQ + PagerDuty</span></div>
+          </div>
+        </div>
+
+        <table>
+          <thead><tr><th>Operational Area</th><th>Lesson Learned in FinCore</th><th>Production Fix / Hardening</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><strong>Twilio Trial <code>[572006]</code></strong></td>
+              <td>Trial accounts block custom SMS bodies and unverified numbers. Pinning <code>fincore.notification.sms.provider=SANDBOX</code> keeps demos clean while preserving full code.</td>
+              <td>Upgrade Twilio account, register sender ID / DLT template (India TRAI compliance for <code>+91</code>), add secondary SMS failover (MSG91 / AWS SNS).</td>
+            </tr>
+            <tr>
+              <td><strong>Gmail Deliverability</strong></td>
+              <td>Personal Gmail SMTP messages can land in Spam without proper sender reputation and face strict daily send caps (~500/day).</td>
+              <td>Use a verified custom domain on SES/SendGrid/Postmark with <strong>SPF</strong>, <strong>DKIM</strong>, and <strong>DMARC</strong> DNS records + bounce webhooks.</td>
+            </tr>
+            <tr>
+              <td><strong>Secrets Management</strong></td>
+              <td><code>application.properties</code> reads <code>FINCORE_MAIL_USERNAME</code>, <code>FINCORE_MAIL_PASSWORD</code>, <code>FINCORE_TWILIO_SID</code>, <code>FINCORE_TWILIO_AUTH_TOKEN</code>, and <code>FINCORE_TWILIO_FROM</code> strictly from env vars — zero hardcoded secrets in Git.</td>
+              <td>Inject secrets via AWS Secrets Manager / HashiCorp Vault / Kubernetes Secrets with automated rotation.</td>
+            </tr>
+            <tr>
+              <td><strong>Pre-Login Sandbox Inbox</strong></td>
+              <td><code>GET /api/auth/sandbox-inbox</code> returns <code>404</code> unless <code>fincore.sandbox.inbox-enabled=true</code>.</td>
+              <td>Keep <code>false</code> in staging/production so OTPs can never be scraped unauthenticated.</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- SECTION 9 -->
+      <section id="s9" class="doc-section">
+        <div class="sec-header"><span class="sec-num">9</span><h2>Testing Strategy &amp; Live Channel Matrix</h2></div>
+        <p>
+          FinCore separates fast, deterministic unit tests (Mockito — zero network calls or SMTP credentials needed)
+          from manual/staging live-channel verification triggered through <code>NotificationsPage.jsx</code>.
+        </p>
+
+        <div class="card-grid">
+          <div class="info-card green">
+            <h4><code>OtpServiceTest</code> (4 Unit Tests)</h4>
+            <ul>
+              <li><code>sendKycOtp_shouldHashOtpMaskEmailAndDispatchRealTime</code> — verifies BCrypt hash encoding, <code>t***@example.com</code> masking, 300s expiry, and <code>dispatchOtpAsync</code> invocation.</li>
+              <li><code>verifyKycOtp_shouldMarkVerifiedOnValidCode</code> — verifies <code>verified == true</code> and <code>verifiedAt</code> timestamp set.</li>
+              <li><code>verifyKycOtp_shouldIncrementAttemptsOnWrongCode</code> — verifies <code>OtpException</code> thrown and <code>attempts</code> incremented to <code>1</code>.</li>
+              <li><code>sendKycOtp_shouldThrowRateLimitWhenHourlyCapReached</code> — mocks 5 sent rows, asserts <code>OtpRateLimitException</code> and <code>verify(otpRepository, never()).save(...)</code>.</li>
+            </ul>
+          </div>
+          <div class="info-card blue">
+            <h4><code>NotificationServiceTest</code> (3 Unit Tests)</h4>
+            <ul>
+              <li><code>dispatchSingle_shouldSendViaSandboxWhenNoLiveProviderEnabled</code> — verifies <code>SENT</code>, <code>SANDBOX</code>, masked <code>displayMessage</code>, and <code>verifyNoInteractions(smtp, twilio)</code>.</li>
+              <li><code>dispatchAlertAsync_shouldRespectCustomerSmsOptOut</code> — verifies email sends when <code>emailLoginAlerts=true</code> while SMS is skipped when <code>smsLoginAlerts=false</code>.</li>
+              <li><code>dispatchSingle_shouldMarkFailedAndIncrementRetryWhenProviderFails</code> — verifies SMTP failure marks <code>FAILED</code>, bumps <code>retryCount=1</code>, and captures <code>errorMessage</code>.</li>
+            </ul>
+          </div>
+        </div>
+
+        <h3>9.1 Live Channel Verification Matrix</h3>
+        <table>
+          <thead><tr><th>Scenario</th><th>Email Provider</th><th>SMS Provider</th><th>Expected Outcome</th></tr></thead>
+          <tbody>
+            <tr><td>Default fresh clone</td><td><code>SANDBOX</code></td><td><code>SANDBOX</code></td><td><code>SENT</code>, <code>sbx-*</code> ID, visible in Sandbox Inbox &amp; Notification Center</td></tr>
+            <tr><td>Gmail App Password set</td><td><code>SMTP</code></td><td><code>SANDBOX</code></td><td>Multipart HTML email delivered (<code>smtp-*</code> ID); SMS saved to Sandbox</td></tr>
+            <tr><td>Twilio Trial enabled</td><td><code>SMTP</code></td><td><code>TWILIO</code></td><td><code>FAILED</code>, HTTP 4xx <code>[572006]</code> captured in <code>ERROR_MESSAGE</code>, <code>retryCount=1</code></td></tr>
+            <tr><td>Live mode on, env var blank</td><td><code>SMTP</code> (no creds)</td><td><code>TWILIO</code> (no creds)</td><td><code>isConfigured() == false</code> &rarr; safe auto-fallback to <code>SANDBOX</code></td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- SECTION 10 -->
+      <section id="s10" class="doc-section">
+        <div class="sec-header"><span class="sec-num">10</span><h2>12 Senior Interview Q&amp;As (Grounded in FinCore)</h2></div>
+
+        <div class="qa-item">
+          <div class="qa-tag">Security &bull; Cryptography</div>
+          <div class="qa-q">1. Why do you hash a 6-digit OTP with BCrypt when it only lives for 5 minutes?</div>
+          <div class="qa-a">If an attacker gains read access to Oracle backups, SQL injection, or logs, plaintext OTPs in <code>OTP_VERIFICATIONS</code> allow immediate account takeover for every active login, password reset, or unfreeze request. BCrypt adds a per-row random salt (defeating rainbow tables) and makes offline cracking slower — and <code>PasswordEncoder.matches()</code> gives constant-time comparison. We also keep raw OTPs out of <code>NOTIFICATIONS.DISPLAY_MESSAGE</code> for the exact same defense-in-depth reason.</div>
+        </div>
+
+        <div class="qa-item">
+          <div class="qa-tag">Security &bull; Purpose Scoping</div>
+          <div class="qa-q">2. What stops an attacker from reusing a <code>LOGIN_OTP</code> to unfreeze an account or change an email?</div>
+          <div class="qa-a">Every repository lookup in <code>OtpService</code> scopes strictly by <code>(otpId, customerId, purpose)</code>. Plus, for profile updates (<code>PROFILE_EMAIL_CHANGE</code> / <code>PROFILE_MOBILE_CHANGE</code>), step 2 calls <code>verifyAndConsumeOtpReturnDestination()</code> so the backend commits the <em>destination stored when the OTP was issued</em> rather than trusting a new email/phone sent by the client in step 2.</div>
+        </div>
+
+        <div class="qa-item">
+          <div class="qa-tag">Architecture &bull; Two-Step vs Atomic</div>
+          <div class="qa-q">3. Why does KYC use separate <code>verifyOtp</code> and <code>consumeVerifiedOtp</code> while login uses <code>verifyAndConsumeOtp</code>?</div>
+          <div class="qa-a">The account-opening wizard is a 3-step UI: the customer verifies KYC OTP in step 2 before submitting account type, branch, and nominee details in step 3. Separating <code>verifiedAt</code> from <code>usedAt</code> lets step 2 succeed and immediately give feedback while ensuring step 3 still proves a verified, unexpired, unused OTP exists — and then stamps <code>usedAt</code> atomically inside account creation.</div>
+        </div>
+
+        <div class="qa-item">
+          <div class="qa-tag">Spring &bull; Async &amp; Transactions</div>
+          <div class="qa-q">4. How does <code>@Async("notificationExecutor")</code> interact with <code>@Transactional</code> and HikariCP connections?</div>
+          <div class="qa-a"><code>OtpService.sendOtpToDestination()</code> commits the <code>OTP_VERIFICATIONS</code> row in the HTTP request transaction, while <code>dispatchOtpAsync()</code> runs on a separate <code>fincore-notif-*</code> thread. Inside that worker, <code>dispatchSingle()</code> is intentionally <em>not</em> <code>@Transactional</code>: the <code>PENDING</code> insert commits before the 5–8s network call, and the final <code>SENT</code>/<code>FAILED</code> update runs in its own short transaction. Note one subtlety: if the caller's outer transaction rolls back <em>after</em> calling <code>@Async</code>, an email could still fire — solving that cleanly requires <code>TransactionSynchronization.afterCommit()</code> or the Transactional Outbox pattern.</div>
+        </div>
+
+        <div class="qa-item">
+          <div class="qa-tag">System Design &bull; Reliability</div>
+          <div class="qa-q">5. What happens if the JVM crashes right after <code>dispatchOtpAsync()</code> is queued? How would you fix it?</div>
+          <div class="qa-a">In-process <code>ThreadPoolTaskExecutor</code> queues live in heap RAM, so up to 100 queued notifications would vanish on crash/restart. The production fix is the <strong>Transactional Outbox Pattern</strong>: write the business row and an <code>OUTBOX_EVENTS</code> row in the <em>same</em> Oracle transaction, publish via Debezium CDC or a <code>FOR UPDATE SKIP LOCKED</code> poller into Apache Kafka, and have idempotent consumers retry with backoff (10s &rarr; 1m &rarr; 5m) before routing poison messages to a Dead Letter Queue (DLQ).</div>
+        </div>
+
+        <div class="qa-item">
+          <div class="qa-tag">Distributed Systems &bull; Rate Limiting</div>
+          <div class="qa-q">6. Your OTP rate limit queries Oracle instead of memory. Why? What is the concurrency edge case?</div>
+          <div class="qa-a">Querying <code>OTP_VERIFICATIONS</code> with <code>IDX_OTP_RATE_LIMIT (CUSTOMER_ID, PURPOSE, CREATED_AT)</code> shares rate-limit state across multiple app pods and survives restarts without adding Redis yet. The edge case is a <strong>TOCTOU race</strong>: two parallel requests arriving in the same millisecond can both pass the cooldown and hourly count check. In production, serialize per <code>(customerId, purpose)</code> using a Redis atomic Lua script or a DB advisory/row lock (e.g., locking the customer row with <code>PESSIMISTIC_WRITE</code>).</div>
+        </div>
+
+        <div class="qa-item">
+          <div class="qa-tag">OOP &bull; Design Patterns</div>
+          <div class="qa-q">7. Spot an LSP (Liskov Substitution Principle) flaw in your <code>NotificationProvider</code> hierarchy.</div>
+          <div class="qa-a"><code>SandboxNotificationProvider.send(...)</code> throws <code>UnsupportedOperationException("Use sendWithChannel...")</code> because the interface didn't pass <code>channel</code>, forcing <code>NotificationService.executeDelivery()</code> to downcast/branch directly on concrete fields instead of iterating a polymorphic <code>Map&lt;String, NotificationProvider&gt;</code>. Refactoring the interface to accept a <code>NotificationPayload</code> record (containing <code>channel</code>, <code>recipient</code>, <code>subject</code>, <code>plainBody</code>, <code>htmlBody</code>) would restore true LSP and Open/Closed extensibility.</div>
+        </div>
+
+        <div class="qa-item">
+          <div class="qa-tag">Security &bull; Web/Email XSS</div>
+          <div class="qa-q">8. How can an email template cause XSS or phishing attacks, and how did you prevent it?</div>
+          <div class="qa-a">If dynamic values like a customer name, account label, or subject contain <code>&lt;a href="https://evil.test"&gt;</code> or script tags, interpolating them raw into HTML email bodies lets attackers inject spoofed links or exploit vulnerable webmail renderers. <code>EmailTemplateBuilder.escapeHtml()</code> escapes <code>&amp;</code>, <code>&lt;</code>, <code>&gt;</code>, and <code>"</code> on <code>subject</code>, <code>messageBody</code>, and <code>eventType</code> before string formatting.</div>
+        </div>
+
+        <div class="qa-item">
+          <div class="qa-tag">Spring Internals</div>
+          <div class="qa-q">9. Why inject <code>ObjectProvider&lt;JavaMailSender&gt;</code> instead of <code>JavaMailSender</code> directly?</div>
+          <div class="qa-a">If Spring Boot's mail auto-configuration doesn't create a <code>JavaMailSender</code> bean (for instance in minimal profiles or when SMTP host properties are absent), direct constructor injection throws <code>NoSuchBeanDefinitionException</code> and aborts startup. <code>ObjectProvider.getIfAvailable()</code> resolves safely to <code>null</code>, letting <code>isConfigured()</code> return <code>false</code> and <code>NotificationService</code> degrade gracefully to <code>SANDBOX</code>.</div>
+        </div>
+
+        <div class="qa-item">
+          <div class="qa-tag">HTTP &amp; Third-Party APIs</div>
+          <div class="qa-q">10. Why build Twilio integration with Java 17's <code>HttpClient</code> instead of the Twilio SDK?</div>
+          <div class="qa-a">Twilio's Messages endpoint is a single form-encoded HTTPS <code>POST</code> with Basic Auth. Using standard-library <code>HttpClient</code> avoids dragging in dozens of transitive dependencies and gives explicit control over connect timeout (<code>5s</code>), request timeout (<code>8s</code>), E.164 phone normalization (<code>+91</code>), and structured <code>[code] message</code> extraction — which immediately caught Twilio Trial error <code>[572006]</code>.</div>
+        </div>
+
+        <div class="qa-item">
+          <div class="qa-tag">Database &bull; Performance</div>
+          <div class="qa-q">11. Why does <code>markAllRead()</code> use a JPQL <code>@Modifying</code> query instead of loading entities?</div>
+          <div class="qa-a">Loading 50+ unread <code>NotificationRecord</code> entities, toggling each flag in Java, and calling <code>saveAll()</code> produces 1 SELECT + N UPDATE statements (and wastes heap/dirty-checking CPU). A single bulk JPQL <code>UPDATE ... WHERE n.customerId = :customerId AND n.read = 0</code> executes one SQL statement leveraging <code>IDX_NOTIF_CUST_UNREAD</code> and returns the exact row count updated.</div>
+        </div>
+
+        <div class="qa-item">
+          <div class="qa-tag">Product &amp; Testing</div>
+          <div class="qa-q">12. Why is <code>POST /api/notifications/test</code> synchronous while OTP dispatch is <code>@Async</code>?</div>
+          <div class="qa-a">For OTPs and login alerts, users care about fast HTTP response time and don't need SMTP wire-level diagnostics in the login response. For the admin/user <strong>Channel Setup &amp; Test</strong> button, immediate diagnostic feedback (did it send via <code>SMTP</code>, fall back to <code>SANDBOX</code>, or fail with Twilio <code>[572006]</code>?) is the entire goal — so running synchronously lets the UI render the exact <code>DeliveryResult</code> in one round-trip without polling.</div>
+        </div>
+      </section>
+
+      <nav class="page-nav">
+        <a href="module-04-beneficiary-management.html">&larr; Module 04: Beneficiary Management</a>
+        <a href="module-06-frontend-architecture-testing.html">Module 06: React Architecture &amp; Testing &rarr;</a>
+      </nav>
+    </main>
+  </div>
+</body>
+</html>
