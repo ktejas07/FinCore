@@ -1,0 +1,25 @@
+-- ============================================================================
+-- FinCore Module 3D: Real-World Account Freeze / Unfreeze & Status History
+-- Schema: FINCORE_APP (Oracle 23ai Free)
+-- ============================================================================
+
+ALTER TABLE BANK_ACCOUNTS ADD (
+    FREEZE_TYPE         VARCHAR2(20)  NULL,
+    FREEZE_REASON_CODE  VARCHAR2(40)  NULL,
+    FROZEN_BY_TYPE      VARCHAR2(20)  NULL,
+    FROZEN_BY           NUMBER(19)    NULL,
+    FROZEN_AT           TIMESTAMP     NULL
+);
+
+ALTER TABLE BANK_ACCOUNTS ADD CONSTRAINT CHK_BANK_ACCOUNTS_FREEZE_TYPE
+    CHECK (FREEZE_TYPE IS NULL OR FREEZE_TYPE IN ('DEBIT_FREEZE', 'TOTAL_FREEZE'));
+
+ALTER TABLE BANK_ACCOUNTS ADD CONSTRAINT CHK_BANK_ACCOUNTS_FROZEN_BY_TYPE
+    CHECK (FROZEN_BY_TYPE IS NULL OR FROZEN_BY_TYPE IN ('CUSTOMER', 'COMPLIANCE'));
+
+ALTER TABLE ACCOUNT_STATUS_HISTORY ADD (
+    FREEZE_TYPE  VARCHAR2(20)  NULL,
+    REASON_CODE  VARCHAR2(40)  NULL
+);
+
+COMMIT;

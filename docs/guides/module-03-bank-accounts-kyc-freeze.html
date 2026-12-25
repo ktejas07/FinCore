@@ -1,0 +1,743 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Module 03 — Bank Accounts, Realistic Onboarding &amp; Freeze Engine | FinCore Guide</title>
+  <link rel="stylesheet" href="guide.css" />
+</head>
+<body>
+  <div class="guide-shell">
+    <aside class="toc">
+      <a href="index.html" class="toc-brand">
+        <div class="toc-mark">F</div>
+        <div><strong>FINCORE GUIDES</strong><span>Architecture &amp; Interview Hub</span></div>
+      </a>
+      <a href="index.html" class="toc-home">&larr; All Modules Hub</a>
+      <div class="toc-label">Module 03 Sections</div>
+      <a href="#sec-1">1. Executive Overview &amp; Context</a>
+      <a href="#sec-2">2. Requirement Gathering</a>
+      <a href="#sec-3">3. Architecture &amp; Layers</a>
+      <a href="#sec-4">4. Execution Flows</a>
+      <a href="#sec-5">5. Oracle Database &amp; SQL</a>
+      <a href="#sec-6">6. REST API Contract</a>
+      <a href="#sec-7">7. Code &amp; Concepts Deep Dive</a>
+      <a href="#sec-8">8. Security &amp; Evolution</a>
+      <a href="#sec-9">9. Testing Strategy</a>
+      <a href="#sec-10">10. 12 Senior Interview Q&amp;As</a>
+      <div class="toc-label">Adjacent Modules</div>
+      <a href="module-02-auth-jwt-security.html">02. Auth, JWT &amp; Security</a>
+      <a href="module-04-beneficiary-management.html">04. Beneficiary Management</a>
+    </aside>
+
+    <main class="main">
+      <header class="hero">
+        <span class="hero-kicker">Module 03 &bull; Core Account Domain &amp; Lifecycle Governance</span>
+        <h1>Bank Accounts, Realistic Onboarding, KYC OTP &amp; Freeze Engine</h1>
+        <p>
+          How FinCore evolved from a toy <code>POST /accounts</code> endpoint into a YONO/HDFC-inspired banking account lifecycle:
+          product &amp; branch catalogs, Oracle sequence 12-digit account numbers, 3-step KYC OTP onboarding,
+          <code>DEBIT_FREEZE</code> vs <code>TOTAL_FREEZE</code>, <code>CUSTOMER</code> vs <code>COMPLIANCE</code> hold governance,
+          exact <code>BigDecimal</code> money handling, optimistic locking, and an immutable status timeline.
+        </p>
+        <div class="hero-stats">
+          <div class="hero-stat"><div class="lbl">REST Endpoints</div><div class="val">11 Account Routes</div></div>
+          <div class="hero-stat"><div class="lbl">Oracle Objects</div><div class="val">4 Tables &bull; 1 Seq</div></div>
+          <div class="hero-stat"><div class="lbl">Money Precision</div><div class="val">NUMBER(19,4)</div></div>
+          <div class="hero-stat"><div class="lbl">Concurrency</div><div class="val">@Version Lock</div></div>
+        </div>
+      </header>
+
+      <!-- SECTION 1 -->
+      <section id="sec-1" class="doc-section">
+        <div class="sec-header"><span class="sec-num">1</span><h2>Executive Overview &amp; Real-World Banking Context</h2></div>
+        <p>
+          In CRUD tutorials, opening a bank account is a single form with <code>type=SAVINGS</code> and an unchecked balance field.
+          In real retail banking apps like <strong>SBI YONO</strong>, <strong>HDFC NetBanking</strong>, or <strong>ICICI iMobile</strong>,
+          a bank account is a <strong>regulated financial contract</strong> tied to a home branch, IFSC routing code, verified KYC identity,
+          nomination, daily velocity caps, and strict freeze/closure governance.
+        </p>
+
+        <div class="card-grid">
+          <div class="info-card red">
+            <h4>Why Simple Account Creation Failed Realism</h4>
+            <ul>
+              <li>No home branch or IFSC snapshot — impossible to route NEFT/IMPS/RTGS transfers.</li>
+              <li>No age, PAN, occupation, or OTP KYC gate — anyone could silently spawn accounts.</li>
+              <li>No nomination or mode of operation (<code>SINGLE</code>, <code>JOINT</code>, <code>EITHER_OR_SURVIVOR</code>).</li>
+              <li>Single boolean <code>isFrozen</code> — could not distinguish card-loss debit pause from a court/compliance total freeze.</li>
+              <li>No audit trail — regulators require <em>who</em> changed status, <em>when</em>, and <em>why</em>.</li>
+            </ul>
+          </div>
+          <div class="info-card green">
+            <h4>How FinCore Module 3 Models Real Banking</h4>
+            <ul>
+              <li><strong>3-Step Wizard</strong> (<code>OpenAccountWizard.jsx</code>): Product/Branch &rarr; KYC + OTP &rarr; Nominee/Terms.</li>
+              <li><strong>Branch &amp; Product Catalogs</strong>: DB-driven <code>ACCOUNT_TYPES</code> &amp; <code>BRANCHES</code> with unique IFSC codes.</li>
+              <li><strong>Collision-Free A/C Numbers</strong>: Oracle sequence <code>FINCORE_ACCOUNT_NO_SEQ</code> starting at <code>100100000001</code>.</li>
+              <li><strong>Dual-Owner Freeze Engine</strong>: <code>CUSTOMER</code> vs <code>COMPLIANCE</code> holds with <code>DEBIT_FREEZE</code> &amp; <code>TOTAL_FREEZE</code>.</li>
+              <li><strong>Append-Only History</strong>: Every transition writes an immutable row to <code>ACCOUNT_STATUS_HISTORY</code>.</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="callout tip">
+          <strong>Interview Framing:</strong> Notice how Module 3 evolved cleanly across <em>three additive SQL migrations</em>:
+          <code>module3_bank_accounts.sql</code> (baseline accounts + catalog + sequence + audit table),
+          <code>module3_realistic_account_opening.sql</code> (branches, IFSC, PAN, DOB, occupation, nominee, daily limit), and
+          <code>module3_realistic_freeze.sql</code> (freeze type, reason code, owner type, timestamp). Mentioning evolutionary schema design immediately signals production experience.
+        </div>
+      </section>
+
+      <!-- SECTION 2 -->
+      <section id="sec-2" class="doc-section">
+        <div class="sec-header"><span class="sec-num">2</span><h2>Requirement Gathering</h2></div>
+        <div class="card-grid">
+          <div class="info-card blue">
+            <h4>Functional Requirements</h4>
+            <ul>
+              <li>Fetch active account types (<code>SAVINGS</code>, <code>CURRENT</code>) and active branches with IFSC codes.</li>
+              <li>Open accounts with initial deposit &ge; product minimum balance, 18+ age check, PAN, occupation, mode of operation, nominee, terms acceptance, and verified <code>ACCOUNT_KYC</code> OTP.</li>
+              <li>Display portfolio summary KPIs (<code>totalAccounts</code>, <code>activeAccounts</code>, <code>totalBalance</code> excluding <code>CLOSED</code>) in a single API call.</li>
+              <li>Mask account numbers by default in UI with per-card reveal toggle and one-click IFSC copy.</li>
+              <li>Support customer freeze (<code>DEBIT_FREEZE</code> / <code>TOTAL_FREEZE</code>), OTP-protected customer unfreeze, admin compliance freeze/unfreeze, zero-balance closure, and newest-first status timeline.</li>
+            </ul>
+          </div>
+          <div class="info-card purple">
+            <h4>Non-Functional Requirements</h4>
+            <ul>
+              <li><strong>Security / IDOR Defense</strong>: Caller identity is always parsed from verified JWT <code>sub</code>; every single-account lookup filters by <em>both</em> <code>ACCOUNT_ID</code> and <code>CUSTOMER_ID</code>.</li>
+              <li><strong>RBAC Separation</strong>: Customer routes require <code>ROLE_CUSTOMER</code>; compliance routes require <code>ROLE_ADMIN</code>.</li>
+              <li><strong>Atomicity</strong>: Account creation, OTP consumption, and audit history inserts commit or roll back inside one <code>@Transactional</code> boundary.</li>
+              <li><strong>Concurrency Safety</strong>: JPA <code>@Version</code> prevents silent lost updates on concurrent status or balance writes.</li>
+              <li><strong>PII Minimization</strong>: Full PAN is never serialized in API responses (<code>XXXXXX</code> + last 4 chars).</li>
+            </ul>
+          </div>
+          <div class="info-card amber">
+            <h4>Financial Precision Rules</h4>
+            <ul>
+              <li>Zero <code>float</code> or <code>double</code> anywhere in Java entities, DTOs, or Oracle columns.</li>
+              <li>Storage precision: Oracle <code>NUMBER(19, 4)</code> (supports up to 15 integer digits + 4 fractional digits for interest/tax accruals).</li>
+              <li>Write scaling: <code>setScale(4, RoundingMode.HALF_UP)</code> before persistence.</li>
+              <li>API display scaling: <code>scaleMoney()</code> outputs 2 decimals (<code>RoundingMode.HALF_UP</code>) in INR.</li>
+              <li>Exact zero check on closure: <code>account.getBalance().compareTo(BigDecimal.ZERO) != 0</code> (never <code>equals()</code> because <code>0.0000</code> != <code>0</code>!).</li>
+            </ul>
+          </div>
+          <div class="info-card teal">
+            <h4>Regulatory, KYC &amp; Freeze Ownership</h4>
+            <ul>
+              <li>Applicant age validated server-side via <code>Period.between(dob, LocalDate.now()).getYears() &lt; 18</code>.</li>
+              <li>PAN format strictly enforced: <code>^[A-Za-z]{5}[0-9]{4}[A-Za-z]$</code> (normalized uppercase).</li>
+              <li>Daily transfer limits assigned server-side (never client-supplied): <code>₹500,000</code> for <code>CURRENT</code>, <code>₹100,000</code> for <code>SAVINGS</code>.</li>
+              <li><code>CUSTOMER</code> freezes require <code>ACCOUNT_UNFREEZE</code> OTP to lift; <code>COMPLIANCE</code> freezes can <em>only</em> be lifted by <code>ROLE_ADMIN</code> and block customer closure.</li>
+              <li>All state transitions emit an immutable <code>ACCOUNT_STATUS_HISTORY</code> row and async security alert.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 3 -->
+      <section id="sec-3" class="doc-section">
+        <div class="sec-header"><span class="sec-num">3</span><h2>Architecture Diagram &amp; Layer Breakdown</h2></div>
+        <p>
+          Module 3 follows FinCore&rsquo;s clean modular-monolith layering. Notice that <code>AccountController</code> never touches repositories directly,
+          <code>BankAccount</code> JPA entities never escape to JSON, and cross-domain calls go through narrow service/repository contracts
+          (<code>OtpService</code>, <code>CustomerRepository</code>).
+        </p>
+
+        <div class="flow-diagram">
+          <div class="flow-row">
+            <div class="flow-box ui"><strong>OpenAccountWizard</strong><span>3-Step React UI</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box ui"><strong>accountApi.js</strong><span>authorizedFetch + JWT</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box api"><strong>AccountController</strong><span>@PreAuthorize + @Valid</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box svc"><strong>AccountServiceImpl</strong><span>@Transactional Rules</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box db"><strong>Oracle 23ai Free</strong><span>FINCORE_APP Schema</span></div>
+          </div>
+          <div class="flow-row" style="margin-top:0.85rem;">
+            <div class="flow-box ui"><strong>DashboardPage.jsx</strong><span>Cards, Modals &amp; Timeline</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box sec"><strong>SecurityConfig</strong><span>Stateless JWT + RBAC</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box svc"><strong>OtpService</strong><span>KYC &amp; Unfreeze OTP</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box db"><strong>4 Account Repos</strong><span>+ CustomerRepository</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box svc"><strong>NotificationService</strong><span>@Async Alert Dispatch</span></div>
+          </div>
+        </div>
+
+        <table>
+          <thead><tr><th>Layer / Artifact</th><th>Key Responsibility</th><th>Notable Files</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><strong>React UI &amp; State</strong></td>
+              <td>Parallel dashboard load (<code>Promise.all</code>), masked account cards, freeze/unfreeze/timeline modals, 3-step onboarding wizard with OTP gating.</td>
+              <td><code>DashboardPage.jsx</code>, <code>OpenAccountWizard.jsx</code></td>
+            </tr>
+            <tr>
+              <td><strong>API Client Wrapper</strong></td>
+              <td>Wraps <code>authorizedFetch</code> from <code>authApi.js</code> to attach in-memory Bearer JWT, refresh cookie (<code>credentials: 'include'</code>), and 401 retry logic.</td>
+              <td><code>frontend/src/api/accountApi.js</code></td>
+            </tr>
+            <tr>
+              <td><strong>REST Controller</strong></td>
+              <td>Maps 11 routes under <code>/api/accounts</code>, enforces <code>@PreAuthorize</code>, runs <code>@Valid</code>, extracts caller ID via <code>Long.valueOf(jwt.getSubject())</code>.</td>
+              <td><code>AccountController.java</code>, 5 Request/Response DTO groups</td>
+            </tr>
+            <tr>
+              <td><strong>Service &amp; Domain</strong></td>
+              <td>Owns age/deposit/branch/type rules, IDOR checks, freeze matrix, OTP consumption, <code>BigDecimal</code> scaling, PAN masking, and status audit logging.</td>
+              <td><code>AccountService.java</code>, <code>AccountServiceImpl.java</code>, 2 domain exceptions</td>
+            </tr>
+            <tr>
+              <td><strong>Repositories</strong></td>
+              <td>Ownership-scoped finder, active catalog queries, newest-first audit query, and native Oracle sequence call (<code>NEXTVAL FROM DUAL</code>).</td>
+              <td><code>BankAccountRepository</code>, <code>AccountTypeRepository</code>, <code>BranchRepository</code>, <code>AccountStatusHistoryRepository</code></td>
+            </tr>
+            <tr>
+              <td><strong>Entities &amp; Oracle</strong></td>
+              <td>Maps <code>BANK_ACCOUNTS</code>, <code>ACCOUNT_TYPES</code>, <code>BRANCHES</code>, <code>ACCOUNT_STATUS_HISTORY</code> with <code>@Version</code>, check constraints, FKs, and indexes.</td>
+              <td><code>BankAccount</code>, <code>AccountType</code>, <code>Branch</code>, <code>AccountStatusHistory</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- SECTION 4 -->
+      <section id="sec-4" class="doc-section">
+        <div class="sec-header"><span class="sec-num">4</span><h2>Complete Execution Flows (Previous &rarr; Current &rarr; Next)</h2></div>
+
+        <h3>4.1 &bull; 3-Step Realistic Account Opening (+ Atomic KYC OTP Consumption)</h3>
+        <div class="flow-diagram">
+          <div class="flow-row">
+            <div class="flow-box ui"><strong>Step 1: Product</strong><span>Type, Branch, Deposit</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box ui"><strong>Step 2: KYC + OTP</strong><span>POST /otp/kyc/send &amp; verify</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box ui"><strong>Step 3: Nominee</strong><span>Mode, Nominee, Terms</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box api"><strong>POST /api/accounts</strong><span>@Valid CreateAccountRequest</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box db"><strong>Atomic Tx Commit</strong><span>OTP + Account + History</span></div>
+          </div>
+        </div>
+        <ul>
+          <li><strong>Previous:</strong> <code>DashboardPage</code> loads active <code>accountTypes</code> and <code>branches</code> via <code>Promise.all</code> and passes them into <code>OpenAccountWizard</code>. Selecting a product auto-fills <code>initialDeposit</code> with that product&rsquo;s <code>minimumBalance</code>.</li>
+          <li><strong>Current (Step 2 Gate):</strong> Customer enters PAN, DOB, and occupation, then calls <code>POST /api/otp/kyc/send</code> and <code>POST /api/otp/kyc/verify</code> (or peeks at <code>GET /api/otp/sandbox-inbox</code> in local dev). The &ldquo;Continue to Nominee&rdquo; button stays disabled until <code>otpVerified === true</code>.</li>
+          <li><strong>Current (Server Transaction):</strong> On <code>POST /api/accounts</code>, <code>AccountServiceImpl.openAccount()</code> executes inside <code>@Transactional</code>: (1) checks <code>Period.between(dob, today) &ge; 18</code>; (2) calls <code>otpService.consumeVerifiedKycOtp(customerId, kycOtpId)</code> stamping <code>usedAt</code>; (3) checks active <code>AccountType</code> &amp; <code>Branch</code>; (4) scales deposit to 4 decimals and validates <code>deposit &ge; minimumBalance</code>; (5) derives <code>dailyTransferLimit</code> (<code>CURRENT=500000</code>, <code>SAVINGS=100000</code>); (6) fetches next 12-digit sequence number; (7) saves <code>BankAccount</code> (<code>ACTIVE</code>, <code>VERIFIED</code>); (8) inserts <code>ACCOUNT_STATUS_HISTORY</code> row (<code>null &rarr; ACTIVE</code>, <code>ACCOUNT_OPENED</code>).</li>
+          <li><strong>Next:</strong> Triggers <code>sendAlertIfCustomerExists()</code> (async email/SMS via <code>NotificationService</code>), returns <code>201 Created</code> with masked PAN, resets wizard state, and invokes <code>onCreated</code> &rarr; <code>loadData()</code> to refresh KPIs. If any rule fails before return, Spring rolls back the entire transaction — including OTP <code>usedAt</code>!</li>
+        </ul>
+
+        <h3>4.2 &bull; Account Listing, Masking, Reveal &amp; Copy IFSC</h3>
+        <ul>
+          <li><strong>Previous:</strong> Authenticated navigation to <code>/dashboard</code> triggers <code>useEffect</code> &rarr; <code>loadData()</code> calling <code>fetchCurrentUser</code>, <code>fetchMyAccounts</code>, <code>fetchAccountTypes</code>, and <code>fetchBranches</code> in parallel.</li>
+          <li><strong>Current:</strong> <code>AccountServiceImpl.getCustomerAccounts(jwtSub)</code> runs in <code>@Transactional(readOnly = true)</code> (skips Hibernate dirty-checking overhead), sorts newest-first, counts <code>ACTIVE</code> accounts, and sums balances across all non-<code>CLOSED</code> accounts using <code>BigDecimal::add</code>.</li>
+          <li><strong>Next:</strong> <code>DashboardPage.jsx</code> masks account numbers by default via <code>maskAcctNo()</code> (<code>&bull;&bull;&bull;&bull; &bull;&bull;&bull;&bull; 0001</code>) to prevent shoulder-surfing. Clicking <strong>Reveal</strong> flips <code>revealedIds[acct.accountId]</code> purely client-side; <strong>Copy IFSC</strong> writes <code>acct.ifscCode</code> to <code>navigator.clipboard</code> with a confirmation banner. If any call fails with <code>401</code> after silent refresh fails, JWT memory state clears and routes to <code>/login</code>.</li>
+        </ul>
+
+        <h3>4.3 &bull; Customer Freeze (<code>DEBIT_FREEZE</code> vs <code>TOTAL_FREEZE</code>)</h3>
+        <ul>
+          <li><strong>Previous:</strong> User clicks <strong>Freeze</strong> on an <code>ACTIVE</code> account card &rarr; opens freeze modal with <code>freezeType</code> (<code>DEBIT_FREEZE</code> default or <code>TOTAL_FREEZE</code>), <code>reasonCode</code> (<code>LOST_DEVICE</code>, <code>SUSPECTED_FRAUD</code>, <code>CUSTOMER_REQUEST</code>), and optional note.</li>
+          <li><strong>Current:</strong> <code>PATCH /api/accounts/{id}/freeze</code> calls <code>freezeAccount()</code> &rarr; <code>findOwnedAccount()</code> (IDOR guard) &rarr; shared <code>applyFreeze(account, customerId, "CUSTOMER", request)</code>. Rejects <code>CLOSED</code> or already-<code>FROZEN</code> accounts with <code>400</code>. Sets <code>status=FROZEN</code>, <code>freezeType</code>, <code>freezeReasonCode</code>, <code>frozenByType=CUSTOMER</code>, <code>frozenBy</code>, and <code>frozenAt</code>.</li>
+          <li><strong>Next:</strong> Writes audit row (<code>ACTIVE &rarr; FROZEN</code>) with <code>freezeType</code> + <code>reasonCode</code>, dispatches <em>&ldquo;FinCore Account Frozen Alert&rdquo;</em> asynchronously, returns <code>200 OK</code>, and refreshes the dashboard so the freeze banner appears immediately.</li>
+        </ul>
+
+        <h3>4.4 &bull; Customer OTP Unfreeze</h3>
+        <ul>
+          <li><strong>Previous:</strong> On a <code>FROZEN</code> card where <code>frozenByType !== 'COMPLIANCE'</code>, user clicks <strong>Unfreeze (OTP)</strong>, clicks <strong>Send Unfreeze OTP</strong> (<code>POST /api/otp/unfreeze/send</code>), reads the 6-digit code (email/SMS or Sandbox Inbox), and submits the form.</li>
+          <li><strong>Current:</strong> <code>PATCH /api/accounts/{id}/unfreeze</code> runs <code>findOwnedAccount()</code>, verifies <code>status == FROZEN</code>, and explicitly blocks if <code>frozenByType == COMPLIANCE</code> (so a crafted API call cannot bypass the hidden UI button). Only after passing those guards does it invoke <code>otpService.verifyAndConsumeOtp(customerId, ACCOUNT_UNFREEZE, otpId, otpCode)</code> in a single step — ensuring failed compliance checks never burn an OTP!</li>
+          <li><strong>Next:</strong> Shared <code>liftFreeze()</code> restores <code>ACTIVE</code>, clears all five freeze columns, records <code>FROZEN &rarr; ACTIVE</code> (<code>OTP_VERIFIED_UNFREEZE</code>) preserving the <em>previous</em> <code>freezeType</code> in history, sends an alert, and returns <code>200 OK</code>.</li>
+        </ul>
+
+        <h3>4.5 &bull; Admin Compliance Freeze &amp; Unfreeze (<code>ROLE_ADMIN</code>)</h3>
+        <ul>
+          <li><strong>Previous:</strong> Back-office compliance client or Postman request sends a JWT containing <code>ROLE_ADMIN</code> to <code>PATCH /api/accounts/admin/{accountId}/freeze</code> or <code>.../unfreeze</code>.</li>
+          <li><strong>Current:</strong> <code>@PreAuthorize("hasRole('ADMIN')")</code> rejects customer tokens with <code>403 Forbidden</code> before entering the method. Unlike customer routes, admin calls use <code>accountRepository.findById(accountId)</code> (no customer ownership filter, returning <code>404</code> if absent). Admin freeze sets <code>frozenByType=COMPLIANCE</code> (accepting codes like <code>COMPLIANCE_HOLD</code>, <code>COURT_ORDER</code>, <code>KYC_EXPIRED</code>). Admin unfreeze clears <em>either</em> <code>CUSTOMER</code> or <code>COMPLIANCE</code> holds without a customer OTP and writes <code>COMPLIANCE_CLEARED</code>.</li>
+          <li><strong>Next:</strong> Customer immediately sees the compliance warning banner on <code>DashboardPage</code>, and both self-service <strong>Unfreeze (OTP)</strong> and <strong>Close</strong> buttons disappear.</li>
+        </ul>
+
+        <h3>4.6 &bull; Account Closure (<code>balance == 0</code>)</h3>
+        <ul>
+          <li><strong>Previous:</strong> User clicks <strong>Close</strong> on a non-<code>CLOSED</code>, non-<code>COMPLIANCE</code>-frozen card.</li>
+          <li><strong>Current:</strong> <code>POST /api/accounts/{id}/close</code> checks: (1) ownership via <code>findOwnedAccount()</code>, (2) not already <code>CLOSED</code>, (3) not under <code>COMPLIANCE</code> freeze, (4) exact zero balance via <code>account.getBalance().compareTo(BigDecimal.ZERO) != 0</code>. If a balance remains (e.g., <code>500.00 INR</code>), it throws <code>AccountOperationException</code> (<code>400</code>).</li>
+          <li><strong>Next:</strong> Sets <code>status=CLOSED</code>, clears any residual customer freeze columns, stamps <code>closedAt</code>, appends <code>CUSTOMER_CLOSURE</code> history row, and returns <code>200 OK</code>. Note: closure is a soft terminal state — rows are never physically deleted (regulatory retention).</li>
+        </ul>
+
+        <h3>4.7 &bull; Status Timeline Audit View</h3>
+        <ul>
+          <li><strong>Previous:</strong> User clicks <strong>Timeline</strong> on any account card (including <code>CLOSED</code> ones).</li>
+          <li><strong>Current:</strong> <code>GET /api/accounts/{id}/history</code> first verifies ownership via <code>findOwnedAccount(customerId, accountId)</code> — preventing customers from peeking at someone else&rsquo;s freeze reasons — then queries <code>findByAccountIdOrderByChangedAtDesc()</code>.</li>
+          <li><strong>Next:</strong> Returns <code>List&lt;AccountStatusHistoryResponse&gt;</code> rendered inside the timeline modal showing <code>oldStatus &rarr; newStatus</code>, <code>freezeType</code> pill, <code>reasonCode</code>, free-text <code>reason</code>, and localized timestamp.</li>
+        </ul>
+      </section>
+
+      <!-- SECTION 5 -->
+      <section id="sec-5" class="doc-section">
+        <div class="sec-header"><span class="sec-num">5</span><h2>Oracle Database Design &amp; SQL Deep Dive</h2></div>
+        <p>
+          All Module 3 objects live in the <code>FINCORE_APP</code> schema on <strong>Oracle 23ai Free</strong> and are evolved strictly via three scripts in
+          <code>src/main/resources/db/</code>. Database <code>CHECK</code>, <code>UNIQUE</code>, and <code>FOREIGN KEY</code> constraints act as the
+          final safety net even if a bug or direct SQL script bypasses the Spring Boot service layer.
+        </p>
+
+        <h3>5.1 &bull; Schema Evolution Timeline</h3>
+        <table>
+          <thead><tr><th>Migration Script</th><th>Objects Created / Altered</th><th>Purpose</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><code>module3_bank_accounts.sql</code></td>
+              <td><code>ACCOUNT_TYPES</code>, <code>FINCORE_ACCOUNT_NO_SEQ</code>, <code>BANK_ACCOUNTS</code>, <code>ACCOUNT_STATUS_HISTORY</code> + 3 indexes</td>
+              <td>Core account ledger metadata, product lookup (<code>SAVINGS</code> min ₹1000 @ 3.50%, <code>CURRENT</code> min ₹5000 @ 0.00%), unique 12-digit generator, audit history.</td>
+            </tr>
+            <tr>
+              <td><code>module3_realistic_account_opening.sql</code></td>
+              <td><code>BRANCHES</code> (4 seeded branches: BR1001–BR1004) + 10 <code>ALTER TABLE</code> columns on <code>BANK_ACCOUNTS</code> + 4 constraints</td>
+              <td>Realistic YONO/HDFC onboarding fields: home branch, mode of operation, daily transfer limit, nominee, PAN, occupation, DOB, KYC status.</td>
+            </tr>
+            <tr>
+              <td><code>module3_realistic_freeze.sql</code></td>
+              <td>5 freeze columns on <code>BANK_ACCOUNTS</code> + 2 check constraints + 2 columns on <code>ACCOUNT_STATUS_HISTORY</code></td>
+              <td>Distinguishes <code>DEBIT_FREEZE</code> vs <code>TOTAL_FREEZE</code>, tracks <code>CUSTOMER</code> vs <code>COMPLIANCE</code> ownership, actor ID, reason code, and timestamp.</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h3>5.2 &bull; Core DDL Highlights (Oracle 23ai)</h3>
+<pre><code>-- Unique 12-digit account number generator (collision-free across concurrent threads)
+CREATE SEQUENCE FINCORE_ACCOUNT_NO_SEQ
+    START WITH 100100000001
+    INCREMENT BY 1
+    NOCACHE
+    NOCYCLE;
+
+-- Core table with exact money precision, optimistic locking, and defense-in-depth CHECKs
+CREATE TABLE BANK_ACCOUNTS (
+    ACCOUNT_ID           NUMBER(19)     GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    CUSTOMER_ID          NUMBER(19)     NOT NULL,
+    ACCOUNT_NUMBER       VARCHAR2(20)   NOT NULL,
+    TYPE_CODE            VARCHAR2(20)   NOT NULL,
+    IFSC_CODE            VARCHAR2(11)   DEFAULT 'FINC0001001' NOT NULL,
+    BRANCH_CODE          VARCHAR2(10)   DEFAULT 'BR1001' NOT NULL,
+    BRANCH_NAME          VARCHAR2(100)  DEFAULT 'Mumbai Main Branch' NOT NULL,
+    MODE_OF_OPERATION    VARCHAR2(30)   DEFAULT 'SINGLE' NOT NULL,
+    DAILY_TRANSFER_LIMIT NUMBER(19, 4)  DEFAULT 100000.0000 NOT NULL,
+    BALANCE              NUMBER(19, 4)  DEFAULT 0 NOT NULL,
+    STATUS               VARCHAR2(20)   DEFAULT 'ACTIVE' NOT NULL,
+    FREEZE_TYPE          VARCHAR2(20)   NULL,
+    FREEZE_REASON_CODE   VARCHAR2(40)   NULL,
+    FROZEN_BY_TYPE       VARCHAR2(20)   NULL,
+    VERSION              NUMBER(19)     DEFAULT 0 NOT NULL,
+    CONSTRAINT UK_BANK_ACCOUNTS_NUMBER UNIQUE (ACCOUNT_NUMBER),
+    CONSTRAINT FK_BANK_ACCOUNTS_CUST   FOREIGN KEY (CUSTOMER_ID) REFERENCES CUSTOMERS (CUSTOMER_ID),
+    CONSTRAINT FK_BANK_ACCOUNTS_TYPE   FOREIGN KEY (TYPE_CODE)   REFERENCES ACCOUNT_TYPES (TYPE_CODE),
+    CONSTRAINT FK_BANK_ACCOUNTS_BRANCH FOREIGN KEY (BRANCH_CODE) REFERENCES BRANCHES (BRANCH_CODE),
+    CONSTRAINT CHK_BANK_ACCOUNTS_BAL   CHECK (BALANCE &gt;= 0),
+    CONSTRAINT CHK_BANK_ACCOUNTS_STAT  CHECK (STATUS IN ('ACTIVE', 'FROZEN', 'CLOSED')),
+    CONSTRAINT CHK_BANK_ACCOUNTS_FREEZE_TYPE    CHECK (FREEZE_TYPE IS NULL OR FREEZE_TYPE IN ('DEBIT_FREEZE', 'TOTAL_FREEZE')),
+    CONSTRAINT CHK_BANK_ACCOUNTS_FROZEN_BY_TYPE CHECK (FROZEN_BY_TYPE IS NULL OR FROZEN_BY_TYPE IN ('CUSTOMER', 'COMPLIANCE'))
+);</code></pre>
+
+        <h3>5.3 &bull; Three Critical Oracle + Hibernate 7 Design Decisions</h3>
+        <div class="card-grid-3">
+          <div class="info-card amber">
+            <h4><code>NUMBER(19,4)</code> vs <code>float/double</code></h4>
+            <p>IEEE-754 binary floats cannot represent <code>0.10</code> exactly (<code>0.1 + 0.2 = 0.30000000000000004</code>). Over millions of interest/fee postings, rounding drift breaks reconciliation. Oracle <code>NUMBER(19,4)</code> paired with Java <code>BigDecimal</code> guarantees exact base-10 arithmetic.</p>
+          </div>
+          <div class="info-card red">
+            <h4><code>@Version</code> Column</h4>
+            <p>Hibernate adds <code>WHERE ACCOUNT_ID=? AND VERSION=?</code> and increments <code>VERSION = VERSION + 1</code> on every UPDATE. If another request committed in between, rowcount is 0 and JPA throws <code>OptimisticLockException</code> instead of silently overwriting the balance or freeze state.</p>
+          </div>
+          <div class="info-card blue">
+            <h4><code>IS_ACTIVE</code> as <code>Integer</code></h4>
+            <p>Oracle 23ai added a native SQL <code>BOOLEAN</code> type, which Hibernate 7 maps Java <code>boolean</code> to by default. Because <code>ACCOUNT_TYPES</code> and <code>BRANCHES</code> use legacy-compatible <code>NUMBER(1) CHECK (IS_ACTIVE IN (0,1))</code>, mapping <code>private Integer active = 1;</code> with an <code>isActive()</code> helper prevents Hibernate schema/bind mismatches.</p>
+          </div>
+        </div>
+
+        <div class="callout">
+          <strong>Why Snapshot <code>BRANCH_NAME</code> &amp; <code>IFSC_CODE</code> on <code>BANK_ACCOUNTS</code>?</strong>
+          Even though <code>BRANCH_CODE</code> is a foreign key to <code>BRANCHES</code>, storing <code>BRANCH_NAME</code> and <code>IFSC_CODE</code> directly on <code>BANK_ACCOUNTS</code> eliminates a join on every account read and preserves historical accuracy at account opening (e.g., if a branch is later renamed or relocated during a bank merger). Also note <code>NOCACHE</code> on <code>FINCORE_ACCOUNT_NO_SEQ</code> guarantees gap-free order on shutdown at the cost of a small per-insert latch overhead — acceptable for account opening volume, though you&rsquo;d switch to <code>CACHE 50</code> at high TPS.
+        </div>
+      </section>
+
+      <!-- SECTION 6 -->
+      <section id="sec-6" class="doc-section">
+        <div class="sec-header"><span class="sec-num">6</span><h2>Complete REST API Contract Reference</h2></div>
+        <p>
+          All routes under <code>/api/accounts</code> require a valid stateless Bearer JWT (missing/invalid token &rarr; <code>401 Unauthorized</code>).
+          Errors serialize to <code>ApiErrorResponse</code> via <code>GlobalExceptionHandler</code> containing <code>timestamp</code>, <code>status</code>, <code>error</code>, <code>message</code>, <code>path</code>, and <code>validationErrors</code>.
+        </p>
+
+        <table>
+          <thead><tr><th>Method &amp; Route</th><th>Role</th><th>Purpose &amp; Key Payload</th><th>Status Codes</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><span class="badge badge-get">GET</span> <code>/api/accounts/types</code></td>
+              <td><code>CUSTOMER</code></td>
+              <td>List active products (<code>typeCode</code>, <code>displayName</code>, <code>minimumBalance</code>, <code>interestRate</code>).</td>
+              <td><code>200</code>, <code>401</code>, <code>403</code></td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-get">GET</span> <code>/api/accounts/branches</code></td>
+              <td><code>CUSTOMER</code></td>
+              <td>List active branches sorted by name (<code>branchCode</code>, <code>branchName</code>, <code>ifscCode</code>, <code>city</code>, <code>state</code>).</td>
+              <td><code>200</code>, <code>401</code>, <code>403</code></td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-get">GET</span> <code>/api/accounts</code></td>
+              <td><code>CUSTOMER</code></td>
+              <td>Return <code>AccountSummaryResponse</code> (<code>totalAccounts</code>, <code>activeAccounts</code>, <code>totalBalance</code>, <code>currency</code>, <code>accounts[]</code>).</td>
+              <td><code>200</code>, <code>401</code>, <code>403</code></td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-post">POST</span> <code>/api/accounts</code></td>
+              <td><code>CUSTOMER</code></td>
+              <td>Open account with <code>CreateAccountRequest</code> (PAN, DOB, occupation, branch, deposit, nominee, <code>kycOtpId</code>, <code>termsAccepted</code>).</td>
+              <td><code>201</code>, <code>400</code>, <code>401</code>, <code>403</code></td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-get">GET</span> <code>/api/accounts/{accountId}</code></td>
+              <td><code>CUSTOMER</code></td>
+              <td>Single owned account details (<code>AccountResponse</code>). Exposed in API (no current caller in <code>accountApi.js</code>).</td>
+              <td><code>200</code>, <code>401</code>, <code>403</code>, <code>404</code></td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-patch">PATCH</span> <code>/api/accounts/{accountId}/freeze</code></td>
+              <td><code>CUSTOMER</code></td>
+              <td>Apply <code>CUSTOMER</code> freeze: <code>freezeType</code>, <code>reasonCode</code>, optional <code>reason</code> (&le;255 chars).</td>
+              <td><code>200</code>, <code>400</code>, <code>401</code>, <code>403</code>, <code>404</code></td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-patch">PATCH</span> <code>/api/accounts/{accountId}/unfreeze</code></td>
+              <td><code>CUSTOMER</code></td>
+              <td>Lift <code>CUSTOMER</code> freeze: <code>otpId</code>, 6-digit <code>otpCode</code>, optional <code>reason</code>. Blocked for <code>COMPLIANCE</code> holds.</td>
+              <td><code>200</code>, <code>400</code>, <code>401</code>, <code>403</code>, <code>404</code></td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-patch">PATCH</span> <code>/api/accounts/admin/{accountId}/freeze</code></td>
+              <td><code>ADMIN</code></td>
+              <td>Apply <code>COMPLIANCE</code> freeze to any account using <code>FreezeAccountRequest</code>.</td>
+              <td><code>200</code>, <code>400</code>, <code>401</code>, <code>403</code>, <code>404</code></td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-patch">PATCH</span> <code>/api/accounts/admin/{accountId}/unfreeze</code></td>
+              <td><code>ADMIN</code></td>
+              <td>Lift <em>any</em> freeze (including <code>COMPLIANCE</code>) with optional <code>AccountStatusRequest</code> body. No customer OTP needed.</td>
+              <td><code>200</code>, <code>400</code>, <code>401</code>, <code>403</code>, <code>404</code></td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-post">POST</span> <code>/api/accounts/{accountId}/close</code></td>
+              <td><code>CUSTOMER</code></td>
+              <td>Soft-close owned account if balance = <code>0.00</code> and not under <code>COMPLIANCE</code> freeze. Optional <code>reason</code> body.</td>
+              <td><code>200</code>, <code>400</code>, <code>401</code>, <code>403</code>, <code>404</code></td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-get">GET</span> <code>/api/accounts/{accountId}/history</code></td>
+              <td><code>CUSTOMER</code></td>
+              <td>Newest-first audit list (<code>AccountStatusHistoryResponse[]</code>) for owned account.</td>
+              <td><code>200</code>, <code>401</code>, <code>403</code>, <code>404</code></td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h3>6.1 &bull; Sample Payloads</h3>
+<pre><code>// POST /api/accounts  -->  201 Created (AccountResponse with maskedPan)
+{
+  "typeCode": "SAVINGS",
+  "branchCode": "BR1002",
+  "initialDeposit": 5000.00,
+  "panNumber": "ABCDE1234F",
+  "dateOfBirth": "1998-06-15",
+  "occupation": "SALARIED",
+  "modeOfOperation": "SINGLE",
+  "nomineeName": "Priya Sharma",
+  "nomineeRelation": "PARENT",
+  "kycOtpId": 42,
+  "termsAccepted": true
+}
+
+// 400 Bad Request from GlobalExceptionHandler (validation failure or business rule)
+{
+  "timestamp": "2026-12-25T15:30:10.123",
+  "status": 400,
+  "error": "Bad Request",
+  "message": "Initial deposit must be at least 5000.00 INR for FinCore Current Account",
+  "path": "/api/accounts",
+  "validationErrors": {}
+}
+
+// Supporting OTP endpoints used by Module 3 UI (ROLE_CUSTOMER, rate-limited 30s / 5/hr -> 429)
+// POST /api/otp/kyc/send        | POST /api/otp/kyc/verify
+// POST /api/otp/unfreeze/send   | GET  /api/otp/sandbox-inbox</code></pre>
+      </section>
+
+      <!-- SECTION 7 -->
+      <section id="sec-7" class="doc-section">
+        <div class="sec-header"><span class="sec-num">7</span><h2>Deep Code &amp; Concept Breakdown</h2></div>
+
+        <h3>7.1 &bull; IDOR Prevention via JWT <code>sub</code> + Composite Ownership Query</h3>
+        <p>
+          <strong>Insecure Direct Object Reference (IDOR)</strong> happens when an API checks authentication (<em>&ldquo;is the user logged in?&rdquo;</em>)
+          but forgets authorization on the resource (<em>&ldquo;does this user own account 10?&rdquo;</em>).
+          FinCore closes both vectors:
+        </p>
+<pre><code>// AccountController.java: never accept customerId from path/query/body
+private Long extractCustomerId(Jwt jwt) {
+    return Long.valueOf(jwt.getSubject());
+}
+
+// AccountServiceImpl.java: filter by BOTH accountId AND authenticated customerId
+private BankAccount findOwnedAccount(Long customerId, Long accountId) {
+    return accountRepository.findByAccountIdAndCustomerId(accountId, customerId)
+            .orElseThrow(() -&gt; new AccountNotFoundException("Bank account not found"));
+}</code></pre>
+        <p>
+          Returning <strong>404 Not Found</strong> with a generic message (instead of <code>403 Forbidden</code>) avoids <em>account enumeration</em>:
+          an attacker probing IDs 1, 2, 3&hellip; cannot tell whether account 2 belongs to another customer or does not exist at all.
+        </p>
+
+        <h3>7.2 &bull; Optimistic Locking (<code>@Version</code>) vs Pessimistic Locking (<code>SELECT FOR UPDATE</code>)</h3>
+        <table>
+          <thead><tr><th>Dimension</th><th>Optimistic Locking (<code>@Version</code> — Current)</th><th>Pessimistic Locking (<code>PESSIMISTIC_WRITE</code>)</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><strong>Mechanism</strong></td>
+              <td>No DB lock held during read/compute. Checks <code>WHERE VERSION = ?</code> on UPDATE; increments version atomically.</td>
+              <td>Issues <code>SELECT ... FOR UPDATE</code>, locking the row inside Oracle until commit/rollback.</td>
+            </tr>
+            <tr>
+              <td><strong>Best Fit</strong></td>
+              <td>Low-contention account metadata: profile edits, freeze/unfreeze, closure, nominee updates.</td>
+              <td>High-contention hot rows: concurrent fund transfers hitting the same merchant/settlement account (Module 6).</td>
+            </tr>
+            <tr>
+              <td><strong>Failure Behavior</strong></td>
+              <td>Throws <code>OptimisticLockException</code> (retryable) with zero risk of deadlocks.</td>
+              <td>Blocks competing threads until commit or lock timeout; requires consistent lock ordering (e.g., sort by <code>accountId</code>) to avoid deadlocks.</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h3>7.3 &bull; <code>CUSTOMER</code> vs <code>COMPLIANCE</code> Freeze Governance Matrix</h3>
+        <table>
+          <thead><tr><th>Action / Caller</th><th><code>ACTIVE</code></th><th><code>FROZEN</code> (<code>CUSTOMER</code>)</th><th><code>FROZEN</code> (<code>COMPLIANCE</code>)</th><th><code>CLOSED</code></th></tr></thead>
+          <tbody>
+            <tr>
+              <td><strong>Customer Freeze</strong></td>
+              <td>Allowed (<code>200</code>)</td>
+              <td>Blocked (<code>400</code> already frozen)</td>
+              <td>Blocked (<code>400</code> already frozen)</td>
+              <td>Blocked (<code>400</code> closed)</td>
+            </tr>
+            <tr>
+              <td><strong>Customer Unfreeze (OTP)</strong></td>
+              <td>Blocked (<code>400</code>)</td>
+              <td>Allowed w/ OTP (<code>200</code>)</td>
+              <td><strong>Blocked (<code>400</code> compliance)</strong></td>
+              <td>Blocked (<code>400</code>)</td>
+            </tr>
+            <tr>
+              <td><strong>Admin Freeze</strong></td>
+              <td>Allowed (<code>200</code>)</td>
+              <td>Blocked (<code>400</code> already frozen)*</td>
+              <td>Blocked (<code>400</code> already frozen)</td>
+              <td>Blocked (<code>400</code> closed)</td>
+            </tr>
+            <tr>
+              <td><strong>Admin Unfreeze</strong></td>
+              <td>Blocked (<code>400</code>)</td>
+              <td>Allowed (<code>200</code>, no OTP)</td>
+              <td>Allowed (<code>200</code>, no OTP)</td>
+              <td>Blocked (<code>400</code>)</td>
+            </tr>
+            <tr>
+              <td><strong>Customer Close</strong></td>
+              <td>Allowed if bal = <code>0</code></td>
+              <td>Allowed if bal = <code>0</code></td>
+              <td><strong>Blocked (<code>400</code> compliance)</strong></td>
+              <td>Blocked (<code>400</code> already closed)</td>
+            </tr>
+          </tbody>
+        </table>
+        <p style="font-size:0.84rem;color:var(--muted);">*Production nuance: an admin escalating an existing <code>CUSTOMER</code> freeze to <code>COMPLIANCE</code> currently requires admin unfreeze then freeze; adding an explicit escalation transition is an easy interview discussion point.</p>
+
+        <h3>7.4 &bull; PAN Masking, Age Check, <code>BigDecimal</code> Rounding &amp; Atomic OTP Consumption</h3>
+        <div class="card-grid">
+          <div class="info-card purple">
+            <h4>PAN Masking (<code>toResponse()</code>)</h4>
+            <p><code>"XXXXXX" + pan.substring(6)</code> returns e.g. <code>XXXXXX234F</code> whenever length is 10 (else <code>null</code>). Full PAN never enters JSON responses or browser memory after form submit.</p>
+          </div>
+          <div class="info-card green">
+            <h4>Exact 18+ Age Check (<code>Period.between</code>)</h4>
+            <p><code>Period.between(dob, LocalDate.now()).getYears() &lt; 18</code> handles leap years and calendar birthdays accurately — unlike fragile <code>days / 365</code> math. Runs server-side even though HTML5 also checks <code>@Past</code>.</p>
+          </div>
+          <div class="info-card amber">
+            <h4><code>BigDecimal</code> Rounding Rules</h4>
+            <p>Inbound deposit: <code>setScale(4, RoundingMode.HALF_UP)</code> to match Oracle <code>NUMBER(19,4)</code>. Outbound JSON: <code>scaleMoney()</code> sets scale <code>2</code> with <code>HALF_UP</code>. Note: Java <code>equals()</code> checks scale (<code>0.00</code> &ne; <code>0</code>), so FinCore always uses <code>compareTo()</code> for money comparisons.</p>
+          </div>
+          <div class="info-card teal">
+            <h4>Atomic <code>@Transactional</code> OTP Consumption</h4>
+            <p>Because <code>openAccount()</code> and <code>otpService.consumeVerifiedKycOtp()</code> share the same Spring transaction (<code>REQUIRED</code> propagation), any exception thrown after consumption (bad deposit, inactive branch, DB failure) rolls back <code>usedAt = NULL</code> automatically. On commit, replay is permanently blocked.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 8 -->
+      <section id="sec-8" class="doc-section">
+        <div class="sec-header"><span class="sec-num">8</span><h2>Security, Failure Modes &amp; Real-World Evolution</h2></div>
+        <div class="card-grid">
+          <div class="info-card red">
+            <h4>Current Gaps &amp; Failure Modes to Own in Interviews</h4>
+            <ul>
+              <li><strong>Missing <code>@Async</code> Outbox:</strong> <code>sendAlertIfCustomerExists()</code> calls <code>dispatchAlertAsync()</code> inside the write transaction. If the DB commit fails right after task submission, a phantom &ldquo;Account Opened&rdquo; email could go out. Fix: <strong>Transactional Outbox + Kafka</strong>.</li>
+              <li><strong>Optimistic Lock UX:</strong> <code>GlobalExceptionHandler</code> currently has no explicit handler for <code>ObjectOptimisticLockingFailureException</code>, so a rare concurrent edit falls into the generic <code>500</code> handler instead of <code>409 Conflict</code>.</li>
+              <li><strong>Plaintext PAN at Rest:</strong> PAN is masked on output but stored unencrypted in <code>BANK_ACCOUNTS.PAN_NUMBER</code>. Production banks apply AES-256-GCM envelope encryption (KMS) plus a deterministic blind index (HMAC-SHA256) for uniqueness lookups.</li>
+              <li><strong>Unbounded Opening Deposit:</strong> Deposit is validated against minimum balance, not sourced from an external payment rail or internal ledger journal.</li>
+            </ul>
+          </div>
+          <div class="info-card blue">
+            <h4>Real-World Evolution Roadmap</h4>
+            <ul>
+              <li><strong>Customer-Level KYC Reuse:</strong> Move PAN/DOB/occupation/KYC status to a centralized <code>CUSTOMER_KYC</code> record (single source of truth) so existing verified customers don&rsquo;t re-enter PAN when opening a second account.</li>
+              <li><strong>Opening Deposit as Immutable Ledger Entry (Module 6):</strong> Instead of seeding <code>BANK_ACCOUNTS.BALANCE</code> directly, post a double-entry journal (<code>DR Cash/Payment Gateway Clearing</code> &rarr; <code>CR Customer Liability Account</code>) with an idempotency key.</li>
+              <li><strong>Account Statement PDFs:</strong> Async report generation (OpenPDF / JasperReports) stored in S3/Object Storage with short-lived pre-signed download URLs.</li>
+              <li><strong>MAB Warnings &amp; Freeze Enforcement:</strong> Scheduled Monthly Average Balance (MAB) penalty job plus transfer-service enforcement ensuring <code>DEBIT_FREEZE</code> blocks outbound debits while allowing inbound credits, and <code>TOTAL_FREEZE</code> blocks both.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 9 -->
+      <section id="sec-9" class="doc-section">
+        <div class="sec-header"><span class="sec-num">9</span><h2>Testing Strategy (Unit Tests &amp; Postman Boundary Matrix)</h2></div>
+
+        <h3>9.1 &bull; Existing Unit Suite: <code>AccountServiceImplTest.java</code></h3>
+        <p>
+          Runs fast and isolated with JUnit 5 + <code>@ExtendWith(MockitoExtension.class)</code> mocking all 5 repositories and <code>OtpService</code>
+          (using an inner <code>AccountTypeStub</code> to supply read-only product fields without reflection).
+        </p>
+        <table>
+          <thead><tr><th>Test Method</th><th>Scenario &amp; Assertions</th><th>What Regression It Catches</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><code>openAccount_shouldRejectUnderageApplicant</code></td>
+              <td>DOB = <code>now().minusYears(16)</code> &rarr; throws <code>AccountOperationException</code>; <code>verifyNoInteractions(otpService, accountRepository)</code>.</td>
+              <td>Prevents underage opening and ensures OTP isn&rsquo;t consumed on failed age check.</td>
+            </tr>
+            <tr>
+              <td><code>closeAccount_shouldRejectNonZeroBalance</code></td>
+              <td><code>balance = 500.0000</code> &rarr; throws <code>AccountOperationException</code>.</td>
+              <td>Prevents abandoning funds in a closed account.</td>
+            </tr>
+            <tr>
+              <td><code>freezeAndUnfreeze_shouldEnforceFreezeTypeOtpAndRecordHistory</code></td>
+              <td>Freeze (<code>DEBIT_FREEZE</code>, <code>LOST_DEVICE</code>) &rarr; verifies <code>FROZEN</code> + <code>CUSTOMER</code>; unfreeze w/ OTP &rarr; verifies <code>ACTIVE</code>, null freezeType, <code>otpService.verifyAndConsumeOtp</code> called once, and <code>statusHistoryRepository.save</code> called twice.</td>
+              <td>Protects full freeze/unfreeze state machine, OTP gating, and audit log completeness.</td>
+            </tr>
+            <tr>
+              <td><code>unfreezeAccount_shouldBlockCustomerFromLiftingComplianceFreeze</code></td>
+              <td><code>frozenByType = COMPLIANCE</code> &rarr; throws <code>AccountOperationException</code>; <code>verify(otpService, never()).verifyAndConsumeOtp(...)</code>.</td>
+              <td>Blocks privilege escalation and prevents wasting a customer OTP.</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h3>9.2 &bull; Postman &amp; Boundary Verification Scenarios</h3>
+        <ul>
+          <li><strong>Age Boundary:</strong> Applicant turning 18 <em>tomorrow</em> &rarr; <code>400</code>; turning 18 <em>today</em> &rarr; <code>201 Created</code>.</li>
+          <li><strong>Deposit Precision &amp; Floor:</strong> <code>CURRENT</code> deposit of <code>4999.99</code> &rarr; <code>400</code>; <code>5000.00</code> &rarr; <code>201</code> with <code>dailyTransferLimit: 500000.00</code>; <code>SAVINGS</code> <code>1000.00</code> &rarr; <code>dailyTransferLimit: 100000.00</code>.</li>
+          <li><strong>OTP Replay &amp; Purpose Confusion:</strong> Re-submit a consumed <code>kycOtpId</code> &rarr; <code>400 OTP has already been used</code>; submit a <code>BENEFICIARY_ADD</code> OTP to unfreeze &rarr; <code>400 OTP request not found</code>.</li>
+          <li><strong>Cross-User IDOR Test:</strong> Token A calls <code>GET</code> / <code>PATCH /freeze</code> / <code>GET /history</code> / <code>POST /close</code> on Customer B&rsquo;s <code>accountId</code> &rarr; <code>404 Bank account not found</code>.</li>
+          <li><strong>RBAC Escalation Test:</strong> Customer token calls <code>PATCH /api/accounts/admin/{id}/freeze</code> &rarr; <code>403 Forbidden</code>.</li>
+          <li><strong>Close After Freeze:</strong> Customer freezes account with <code>0.00</code> balance &rarr; <code>POST /close</code> succeeds (clears freeze metadata); Admin places <code>COMPLIANCE</code> freeze with <code>0.00</code> balance &rarr; <code>POST /close</code> fails with <code>400</code>.</li>
+        </ul>
+      </section>
+
+      <!-- SECTION 10 -->
+      <section id="sec-10" class="doc-section">
+        <div class="sec-header"><span class="sec-num">10</span><h2>12 Senior Interview Q&amp;As (Grounded in FinCore Module 3)</h2></div>
+
+        <div class="qa-item">
+          <div class="qa-tag">Security &bull; IDOR</div>
+          <div class="qa-q">Q1. How do you prevent IDOR across every bank account endpoint?</div>
+          <div class="qa-a">We never accept <code>customerId</code> from request bodies, headers, or URLs. <code>AccountController</code> parses it strictly from the verified JWT <code>sub</code> claim (<code>jwt.getSubject()</code>), and every single-account customer service method queries <code>findByAccountIdAndCustomerId(accountId, customerId)</code>. If missing or owned by someone else, it throws a generic <code>AccountNotFoundException</code> (<code>404</code>) so callers can&rsquo;t enumerate valid account IDs.</div>
+        </div>
+
+        <div class="qa-item">
+          <div class="qa-tag">Concurrency &bull; JPA</div>
+          <div class="qa-q">Q2. Why did you use <code>@Version</code> optimistic locking on <code>BANK_ACCOUNTS</code> instead of pessimistic locking?</div>
+          <div class="qa-a">Account lifecycle updates (freeze, unfreeze, closure) are low-contention operations where holding DB row locks hurts throughput and invites deadlocks. <code>@Version</code> checks the row version at commit time with zero locking overhead. However, once Module 6 introduces high-contention concurrent transfers hitting the same account, we&rsquo;ll pair <code>@Version</code> with <code>SELECT ... FOR UPDATE</code> (locking accounts in ascending <code>accountId</code> order to guarantee deadlock freedom).</div>
+        </div>
+
+        <div class="qa-item">
+          <div class="qa-tag">Database &bull; Oracle</div>
+          <div class="qa-q">Q3. Why generate account numbers with an Oracle <code>SEQUENCE</code> instead of <code>MAX(ACCOUNT_NUMBER) + 1</code> or random numbers?</div>
+          <div class="qa-a"><code>SELECT MAX(...) + 1</code> causes race conditions (two concurrent requests read the same max) and triggers unique constraint failures or full-index locks. Random generation requires retry loops on collision. <code>FINCORE_ACCOUNT_NO_SEQ.NEXTVAL</code> is atomic inside Oracle&rsquo;s SGA, guaranteed collision-free, monotonically formatted to 12 digits (<code>100100000001+</code>), and backed by <code>UK_BANK_ACCOUNTS_NUMBER</code>.</div>
+        </div>
+
+        <div class="qa-item">
+          <div class="qa-tag">Financial Precision</div>
+          <div class="qa-q">Q4. Why store <code>NUMBER(19,4)</code> in Oracle when INR only displays 2 decimal places?</div>
+          <div class="qa-a">Intermediate financial calculations — daily interest accruals, GST/TDS deductions, and FX conversions — need sub-paisa precision before final settlement rounding. Storing 4 decimal places in Oracle with Java <code>BigDecimal</code> (<code>HALF_UP</code>) avoids cumulative rounding drift while <code>scaleMoney()</code> formats API outputs cleanly to 2 decimals.</div>
+        </div>
+
+        <div class="qa-item">
+          <div class="qa-tag">Java Pitfall</div>
+          <div class="qa-q">Q5. Why does <code>closeAccount()</code> use <code>compareTo(BigDecimal.ZERO) != 0</code> instead of <code>equals()</code>?</div>
+          <div class="qa-a">In Java, <code>BigDecimal.equals()</code> compares <em>both value and scale</em>: <code>new BigDecimal("0.0000").equals(BigDecimal.ZERO)</code> returns <code>false</code>! Since Oracle <code>NUMBER(19,4)</code> hydrates with scale 4, using <code>equals()</code> would wrongly block legitimate zero-balance closures. <code>compareTo()</code> compares numeric value only.</div>
+        </div>
+
+        <div class="qa-item">
+          <div class="qa-tag">Hibernate 7 &bull; Oracle 23ai</div>
+          <div class="qa-q">Q6. Why is <code>IS_ACTIVE</code> mapped as <code>Integer</code> instead of <code>boolean</code> in <code>AccountType</code> and <code>Branch</code>?</div>
+          <div class="qa-a">Oracle 23ai supports native SQL <code>BOOLEAN</code>, so Hibernate 7 binds Java <code>boolean</code> using SQL boolean types by default. Because our schema enforces <code>NUMBER(1) CHECK (IS_ACTIVE IN (0, 1))</code> for compatibility, mapping it as <code>Integer active = 1;</code> with a helper <code>isActive()</code> avoids type-mismatch exceptions on validation and queries without extra dialect converters.</div>
+        </div>
+
+        <div class="qa-item">
+          <div class="qa-tag">Transactions &bull; OTP</div>
+          <div class="qa-q">Q7. What happens if a customer&rsquo;s KYC OTP is valid, but their initial deposit is below the minimum balance?</div>
+          <div class="qa-a"><code>AccountServiceImpl.openAccount()</code> runs inside one <code>@Transactional</code> boundary. Even though <code>otpService.consumeVerifiedKycOtp()</code> executes before the deposit check, throwing the unchecked <code>AccountOperationException</code> marks the transaction for rollback — reverting <code>usedAt</code> back to <code>NULL</code> so the user can fix the deposit and resubmit without requesting another OTP.</div>
+        </div>
+
+        <div class="qa-item">
+          <div class="qa-tag">Security &bull; Two-Step vs One-Step OTP</div>
+          <div class="qa-q">Q8. Why does account opening use two-step OTP (<code>verify</code> then <code>consume</code>) while unfreeze uses one-step (<code>verifyAndConsumeOtp</code>)?</div>
+          <div class="qa-a">In the 3-step wizard, Step 2 verifies the user before unlocking Step 3 (nominee + terms), so we stamp <code>verifiedAt</code> first and atomically stamp <code>usedAt</code> during final submission. Unfreeze is a single modal submit — combining verification and consumption eliminates an extra round trip and shrinks the window where an intercepted verified OTP ID could be reused. Both flows check purpose scoping so an OTP for one action cannot be replayed for another.</div>
+        </div>
+
+        <div class="qa-item">
+          <div class="qa-tag">Domain Modeling</div>
+          <div class="qa-q">Q9. Why separate <code>FREEZE_TYPE</code> from <code>FROZEN_BY_TYPE</code>?</div>
+          <div class="qa-a">They represent orthogonal axes. <code>FREEZE_TYPE</code> controls <em>financial behavior</em> (<code>DEBIT_FREEZE</code> lets salary/refund credits in while blocking outgoing fraud; <code>TOTAL_FREEZE</code> halts everything). <code>FROZEN_BY_TYPE</code> controls <em>governance</em> (who can lift it: <code>CUSTOMER</code> via OTP vs <code>COMPLIANCE</code> strictly by <code>ROLE_ADMIN</code>). Collapsing both into one status enum creates an unmaintainable explosion of states.</div>
+        </div>
+
+        <div class="qa-item">
+          <div class="qa-tag">Frontend Security</div>
+          <div class="qa-q">Q10. Why hide the Unfreeze/Close buttons in React for compliance holds if the backend also rejects them?</div>
+          <div class="qa-a">Hiding buttons is <em>UX</em>; enforcing checks in <code>AccountServiceImpl</code> is <em>security</em>. Any attacker can bypass React with curl/Postman. In fact, in <code>unfreezeAccount()</code> we check <code>frozenByType == COMPLIANCE</code> <em>before</em> calling <code>otpService.verifyAndConsumeOtp()</code> so unauthorized requests fail fast without burning a valid OTP.</div>
+        </div>
+
+        <div class="qa-item">
+          <div class="qa-tag">Distributed Systems</div>
+          <div class="qa-q">Q11. What subtle bug exists with calling <code>@Async</code> notification alerts inside <code>@Transactional</code> service methods?</div>
+          <div class="qa-a">The async thread can execute <em>before</em> the DB transaction commits (or even if it rolls back right afterward), sending a false &ldquo;Account Opened&rdquo; or &ldquo;Account Frozen&rdquo; email. In production, we fix this via <code>@TransactionalEventListener(phase = AFTER_COMMIT)</code> for simple monoliths or the <strong>Transactional Outbox + Kafka</strong> pattern for guaranteed at-least-once delivery across JVM crashes.</div>
+        </div>
+
+        <div class="qa-item">
+          <div class="qa-tag">Architecture &amp; Scale</div>
+          <div class="qa-q">Q12. How would Module 3 change when adding Module 6 double-entry fund transfers?</div>
+          <div class="qa-a">Direct writes to <code>BANK_ACCOUNTS.BALANCE</code> during opening would move to an immutable <code>LEDGER_ENTRIES</code> journal (double-entry debit/credit posting with idempotency keys). <code>BANK_ACCOUNTS.BALANCE</code> becomes a transactional cached projection reconciled against the ledger. Transfer services will also enforce <code>DAILY_TRANSFER_LIMIT</code> and respect <code>DEBIT_FREEZE</code> (block sender) and <code>TOTAL_FREEZE</code> (block both sender &amp; receiver).</div>
+        </div>
+      </section>
+
+      <nav class="page-nav">
+        <a href="module-02-auth-jwt-security.html">&larr; Previous: Module 02 — Auth, JWT &amp; Security</a>
+        <a href="module-04-beneficiary-management.html">Next: Module 04 — Beneficiary Management &rarr;</a>
+      </nav>
+    </main>
+  </div>
+</body>
+</html>
