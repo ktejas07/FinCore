@@ -1,0 +1,1191 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Module 01 — Customer Registration, Profile &amp; KYC | FinCore Guides</title>
+  <link rel="stylesheet" href="guide.css" />
+</head>
+
+<body>
+  <div class="guide-shell">
+    <aside class="toc">
+      <a href="index.html" class="toc-brand">
+        <div class="toc-mark">F</div>
+        <div><strong>FINCORE GUIDES</strong><span>Architecture &amp; Interview Hub</span></div>
+      </a>
+      <a href="index.html" class="toc-home">&larr; Back to All Modules</a>
+      <div class="toc-label">All Modules</div>
+      <a href="module-01-customer-registration-profile.html">01. Customer, Registration &amp; KYC</a>
+      <a href="module-02-auth-jwt-security.html">02. Auth, JWT, RBAC &amp; Security</a>
+      <a href="module-03-bank-accounts-kyc-freeze.html">03. Bank Accounts &amp; Freeze Engine</a>
+      <a href="module-04-beneficiary-management.html">04. Beneficiary Management</a>
+      <a href="module-05-otp-notification-service.html">05. OTP &amp; Real-Time Notifications</a>
+      <a href="module-06-frontend-architecture-testing.html">06. React Architecture &amp; Testing</a>
+      <div class="toc-label">On This Page</div>
+      <a href="#sec-1">1. Executive Overview &amp; Context</a>
+      <a href="#sec-2">2. Requirement Gathering</a>
+      <a href="#sec-3">3. HLD &amp; LLD Architecture</a>
+      <a href="#sec-4">4. Execution Flows (Prev &rarr; Next)</a>
+      <a href="#sec-5">5. Oracle DB &amp; SQL Deep Dive</a>
+      <a href="#sec-6">6. REST API Contract &amp; Payloads</a>
+      <a href="#sec-7">7. Deep Code &amp; Concepts</a>
+      <a href="#sec-8">8. Security &amp; Scale Trade-offs</a>
+      <a href="#sec-9">9. Testing &amp; Postman Checklist</a>
+      <a href="#sec-10">10. 12 Interview Q&amp;As</a>
+    </aside>
+
+    <main class="main">
+      <header class="hero">
+        <span class="hero-kicker">Module 01 &bull; Identity Onboarding &amp; KYC Domain</span>
+        <h1>Customer Registration, Profile Management &amp; PAN/Aadhaar KYC</h1>
+        <p>
+          Complete engineering handbook for FinCore&rsquo;s digital onboarding lifecycle &mdash; from public
+          self-registration
+          and email OTP activation to authenticated KYC updates, SHA-256 Aadhaar hashing, masked display responses,
+          Oracle <code>ENABLE NOVALIDATE</code> uniqueness constraints, and hijack-proof two-step email/mobile changes.
+        </p>
+        <div class="hero-stats">
+          <div class="hero-stat">
+            <div class="lbl">REST Endpoints</div>
+            <div class="val">7 (1 Public, 6 Auth)</div>
+          </div>
+          <div class="hero-stat">
+            <div class="lbl">KYC Storage</div>
+            <div class="val">SHA-256 + Last4</div>
+          </div>
+          <div class="hero-stat">
+            <div class="lbl">Password Policy</div>
+            <div class="val">BCrypt(12) &bull; 12&ndash;72ch</div>
+          </div>
+          <div class="hero-stat">
+            <div class="lbl">Unit Tests</div>
+            <div class="val">4 Core Cases (Mockito)</div>
+          </div>
+        </div>
+      </header>
+
+      <!-- SECTION 1 -->
+      <section id="sec-1" class="doc-section">
+        <div class="sec-header"><span class="sec-num">1</span>
+          <h2>Executive Overview &amp; Real-World Banking Context</h2>
+        </div>
+        <p>
+          Every regulated digital banking journey &mdash; whether <strong>SBI YONO</strong>, <strong>HDFC
+            NetBanking</strong>,
+          <strong>ICICI iMobile</strong>, or <strong>Axis Open</strong> &mdash; begins by establishing a trusted,
+          deduplicated
+          <strong>Customer Identity &amp; KYC profile</strong> before a user is allowed to open savings accounts, add
+          beneficiaries,
+          or move money. Unlike consumer social apps where you can silently create five accounts with the same phone
+          number
+          or fake an email address, banks operate under strict <strong>RBI KYC/AML Master Directions</strong> and
+          <strong>DPDP Act 2023</strong> data-minimization rules: one legal human identity must map cleanly to one
+          customer record,
+          and sensitive government identifiers like Aadhaar must never be leaked or stored in cleartext unnecessarily.
+        </p>
+        <div class="card-grid-3">
+          <div class="info-card purple">
+            <h4>What Real Banks Do</h4>
+            <p>Digital onboarding separates <strong>identity creation</strong> (<code>PENDING_VERIFICATION</code>) from
+              <strong>activated access</strong> (<code>ACTIVE</code>), requires verified email/mobile channels for OTP
+              recovery, and masks PAN/Aadhaar everywhere in the UI (e.g. <code>XXXX-XXXX-1234</code>).</p>
+          </div>
+          <div class="info-card blue">
+            <h4>How FinCore Implements It</h4>
+            <p><code>com.fincore.customer</code> enforces normalization, uniqueness across Email, Mobile, PAN, and
+              Aadhaar hash, BCrypt(12) password hashing, automatic <code>CUSTOMER</code> RBAC role assignment, and
+              OTP-gated activation and contact updates.</p>
+          </div>
+          <div class="info-card green">
+            <h4>Downstream Dependencies</h4>
+            <p>Once <code>ACCOUNT_STATUS = 'ACTIVE'</code> and <code>EMAIL_VERIFIED = 1</code>, Modules 02&ndash;05
+              reuse this <code>CUSTOMER_ID</code> as the anchor foreign key for JWT <code>sub</code> claims,
+              <code>BANK_ACCOUNTS</code>, <code>BENEFICIARIES</code>, <code>OTP_VERIFICATIONS</code>, and alerts.</p>
+          </div>
+        </div>
+        <div class="callout tip">
+          <strong>Key Interview Framing:</strong> Position Module 01 not as a &ldquo;simple user CRUD table,&rdquo; but
+          as a
+          <strong>defense-in-depth banking identity boundary</strong>. Mention that raw Aadhaar is discarded immediately
+          after computing
+          its SHA-256 digest and last 4 digits, that profile endpoints derive ownership strictly from the signed JWT
+          <code>sub</code>
+          claim (preventing IDOR), and that changing an email or mobile requires proving ownership of the <em>new</em>
+          channel via OTP
+          while simultaneously alerting the <em>old</em> email address.
+        </div>
+      </section>
+
+      <!-- SECTION 2 -->
+      <section id="sec-2" class="doc-section">
+        <div class="sec-header"><span class="sec-num">2</span>
+          <h2>Requirement Gathering</h2>
+        </div>
+        <p>Before writing a single entity or controller, Module 01 was scoped across four engineering dimensions typical
+          of a production banking design doc:</p>
+        <div class="card-grid">
+          <div class="info-card blue">
+            <h4>Functional Requirements (FR)</h4>
+            <ul>
+              <li><strong>FR-1 Self-Registration:</strong> Public onboarding collecting full name, email, mobile
+                (10&ndash;15 digits), PAN (10 chars), simulated Aadhaar (12 digits), and strong password.</li>
+              <li><strong>FR-2 Email OTP Activation:</strong> New customers start as <code>PENDING_VERIFICATION</code>
+                (<code>EMAIL_VERIFIED = 0</code>) and receive a 6-digit OTP to activate their profile.</li>
+              <li><strong>FR-3 Authenticated Profile View:</strong> Signed-in customers view their name, email, mobile,
+                verification flags, status, and <em>masked</em> PAN/Aadhaar only.</li>
+              <li><strong>FR-4 Partial KYC Update:</strong> Customers update full name without re-entering PAN/Aadhaar
+                (empty strings allowed), or rotate PAN/Aadhaar with uniqueness checks.</li>
+              <li><strong>FR-5 Two-Step Contact Change:</strong> Email and mobile changes require Step 1
+                (<code>send-otp</code> to the new address/number) and Step 2 (<code>verify</code> OTP to commit and flip
+                verified flag to <code>true</code>).</li>
+            </ul>
+          </div>
+          <div class="info-card teal">
+            <h4>Non-Functional Requirements (NFR)</h4>
+            <ul>
+              <li><strong>NFR-1 Data Integrity:</strong> Dual-layer uniqueness enforcement &mdash; service-level
+                <code>existsBy*</code> checks for clean UX messages backed by Oracle unique constraints.</li>
+              <li><strong>NFR-2 Transactional Atomicity:</strong> Creating the <code>CUSTOMERS</code> row, assigning
+                <code>CUSTOMER_ROLES</code>, and generating the verification OTP occur inside one
+                <code>@Transactional</code> boundary.</li>
+              <li><strong>NFR-3 Zero PII Leakage:</strong> DTOs exclude <code>passwordHash</code>, raw
+                <code>panNumber</code>, and <code>aadhaarHash</code>; logs mask emails (<code>t***@example.com</code>)
+                and phones.</li>
+              <li><strong>NFR-4 Latency &amp; Non-Blocking I/O:</strong> BCrypt(12) takes ~250&ndash;400ms by design;
+                outbound email/SMS dispatch runs asynchronously via <code>NotificationService</code>.</li>
+              <li><strong>NFR-5 Backward Compatibility:</strong> Oracle schema migrations safely accommodate legacy test
+                rows lacking PAN/Aadhaar or having duplicate test mobile numbers.</li>
+            </ul>
+          </div>
+          <div class="info-card red">
+            <h4>Security &amp; Compliance Requirements</h4>
+            <ul>
+              <li><strong>SC-1 No Raw Aadhaar Storage:</strong> Only 64-char SHA-256 hex digest
+                (<code>AADHAAR_HASH</code>) + 4-char suffix (<code>AADHAAR_LAST4</code>) touch Oracle.</li>
+              <li><strong>SC-2 Strong Password Policy:</strong> 12&ndash;72 chars (respecting BCrypt&rsquo;s 72-byte
+                truncation ceiling) requiring upper, lower, digit, and special character.</li>
+              <li><strong>SC-3 Authorization &amp; Anti-IDOR:</strong> No <code>/{customerId}</code> path variable on
+                profile endpoints; <code>Long.valueOf(jwt.getSubject())</code> enforces self-only access.</li>
+              <li><strong>SC-4 Rate Limiting:</strong> <code>LoginRateLimitInterceptor</code> caps
+                <code>/api/customers/register</code> and <code>*/send-otp</code> at <strong>6 req/min/IP</strong>;
+                <code>OtpService</code> enforces 30s cooldown &amp; 5 OTPs/hour/purpose.</li>
+              <li><strong>SC-5 Tamper Alerts:</strong> Profile/KYC updates, email changes (alert sent to <em>old</em>
+                email), and mobile changes emit security alerts.</li>
+            </ul>
+          </div>
+          <div class="info-card amber">
+            <h4>Edge Cases Identified Upfront</h4>
+            <ul>
+              <li><strong>Case &amp; Whitespace Noise:</strong> <code>"  Tejas@Example.COM "</code> and
+                <code>"abcde1234f"</code> must normalize to lowercase email and uppercase PAN before uniqueness checks
+                and persistence.</li>
+              <li><strong>Same-Value Contact Change:</strong> Submitting the customer&rsquo;s current email or mobile in
+                Step 1 must fail fast with HTTP <code>400</code> instead of burning an OTP quota.</li>
+              <li><strong>Concurrent Claim Race (TOCTOU):</strong> Two users verify OTPs for the same new email
+                simultaneously; Step 2 re-checks uniqueness <em>and</em> Oracle&rsquo;s unique constraint catches any
+                microsecond race with HTTP <code>409</code>.</li>
+              <li><strong>Destination Swap Attack:</strong> Attacker requests OTP for email A (theirs), then tries to
+                submit email B (victim&rsquo;s) in Step 2. Prevented because Step 2 ignores client email and reads
+                <code>otp.getDestination()</code> from DB.</li>
+              <li><strong>Optional Partial KYC Edit:</strong> Passing <code>""</code> for PAN/Aadhaar on
+                <code>PUT /profile</code> must keep existing values intact rather than overwriting them with blanks.
+              </li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 3 -->
+      <section id="sec-3" class="doc-section">
+        <div class="sec-header"><span class="sec-num">3</span>
+          <h2>High-Level &amp; Low-Level System Design Architecture</h2>
+        </div>
+        <p>
+          Module 01 follows FinCore&rsquo;s clean <strong>layered modular-monolith architecture</strong>. The React
+          frontend communicates
+          through the Vite <code>/api</code> dev proxy to Spring Boot, where security filters and rate-limit
+          interceptors guard
+          <code>CustomerController</code>, domain rules run inside transactional <code>CustomerService</code>, and
+          persistence hits
+          Oracle 23ai Free through Spring Data JPA.
+        </p>
+
+        <h3>High-Level Component Flow</h3>
+        <div class="flow-diagram">
+          <div class="flow-row">
+            <div class="flow-box ui"><strong>RegisterPage.jsx</strong><span>2-phase UI (form &rarr; OTP)</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box ui"><strong>authApi / profileApi</strong><span>fetch + authorizedFetch</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box sec"><strong>SecurityFilterChain</strong><span>CORS, Headers, JWT</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box sec"><strong>RateLimitInterceptor</strong><span>6/min register &amp; send-otp</span>
+            </div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box api"><strong>CustomerController</strong><span>@Valid + @PreAuthorize</span></div>
+          </div>
+          <div class="flow-row" style="margin-top:0.8rem;">
+            <div class="flow-box svc"><strong>CustomerService</strong><span>@Transactional + KYC rules</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box svc"><strong>PasswordEncoder</strong><span>BCrypt (cost 12)</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box svc"><strong>OtpService</strong><span>SecureRandom + BCrypt OTP</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box db"><strong>Oracle 23ai Free</strong><span>CUSTOMERS &bull; CUSTOMER_ROLES</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box svc"><strong>NotificationService</strong><span>@Async Email / SMS / Inbox</span></div>
+          </div>
+        </div>
+
+        <h3>Low-Level Layer-by-Layer File Breakdown</h3>
+        <table>
+          <thead>
+            <tr>
+              <th>Layer</th>
+              <th>Repository File</th>
+              <th>Single Responsibility</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Frontend UI</td>
+              <td><code>frontend/src/pages/RegisterPage.jsx</code></td>
+              <td>Two-phase state machine (<code>register</code> &rarr; <code>verify</code>); auto-uppercases PAN,
+                checks password match client-side, integrates <code>PasswordStrength</code> and Sandbox Inbox.</td>
+            </tr>
+            <tr>
+              <td>Frontend UI</td>
+              <td><code>frontend/src/pages/ProfilePage.jsx</code></td>
+              <td>Protected <code>/profile</code> route inside <code>AppShell</code>; handles name/KYC form (clears raw
+                PAN/Aadhaar inputs post-save) and two independent OTP verification cards for email &amp; mobile.</td>
+            </tr>
+            <tr>
+              <td>Frontend API</td>
+              <td><code>frontend/src/api/authApi.js</code><br /><code>frontend/src/api/profileApi.js</code></td>
+              <td><code>registerCustomer</code> uses public <code>request()</code>; profile endpoints use
+                <code>authorizedFetch()</code> with in-memory Bearer JWT, <code>credentials: 'include'</code>, and
+                single <code>401</code> auto-refresh retry.</td>
+            </tr>
+            <tr>
+              <td>API / Web</td>
+              <td><code>customer/CustomerController.java</code></td>
+              <td>Exposes 7 endpoints under <code>/api/customers</code>; applies <code>@Valid</code> and
+                <code>@PreAuthorize("hasRole('CUSTOMER')")</code>; extracts <code>customerId</code> from
+                <code>jwt.getSubject()</code>.</td>
+            </tr>
+            <tr>
+              <td>DTOs</td>
+              <td>
+                <code>customer/CustomerRegistrationRequest.java</code><br /><code>customer/CustomerResponse.java</code><br /><code>customer/CustomerDtos.java</code>
+              </td>
+              <td>Immutable Java <code>record</code> types encapsulating Jakarta Bean Validation regexes and
+                guaranteeing responses only emit masked PAN/Aadhaar &mdash; never hashes or secrets.</td>
+            </tr>
+            <tr>
+              <td>Domain Service</td>
+              <td><code>customer/CustomerService.java</code></td>
+              <td>Owns normalization, uniqueness checks, SHA-256 <code>hashAadhaar()</code>, <code>maskPan()</code>,
+                BCrypt encoding, RBAC role insertion, 2-step OTP orchestration, and security alerts.</td>
+            </tr>
+            <tr>
+              <td>Exceptions</td>
+              <td>
+                <code>customer/DuplicateEmailException.java</code><br /><code>customer/DuplicateMobileException.java</code><br /><code>common/GlobalExceptionHandler.java</code>
+              </td>
+              <td>Domain exceptions mapped cleanly to HTTP <code>409 Conflict</code> JSON <code>ApiErrorResponse</code>
+                without leaking Oracle constraint names or stack traces.</td>
+            </tr>
+            <tr>
+              <td>Persistence</td>
+              <td>
+                <code>customer/Customer.java</code><br /><code>customer/CustomerRepository.java</code><br /><code>auth/CustomerRoleRepository.java</code>
+              </td>
+              <td>JPA entity with <code>@PrePersist</code>/<code>@PreUpdate</code> hooks, <code>NUMBER(1)</code> boolean
+                flags, uniqueness queries, and native atomic SQL updates for Module 02 login lockouts.</td>
+            </tr>
+            <tr>
+              <td>Database DDL</td>
+              <td>
+                <code>src/main/resources/db/module1_profile_kyc.sql</code><br /><code>src/main/resources/db/module2_auth_hardening.sql</code>
+              </td>
+              <td>Adds KYC columns, verification flags, status/flag <code>CHECK</code> constraints,
+                <code>ENABLE NOVALIDATE</code> unique constraints, RBAC tables, and OTP rate-limit composite index.</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- SECTION 4 -->
+      <section id="sec-4" class="doc-section">
+        <div class="sec-header"><span class="sec-num">4</span>
+          <h2>Complete Execution Flows (Previous &rarr; Current &rarr; Next)</h2>
+        </div>
+        <p>Every workflow in Module 01 traces deterministically from the React event handler down to Oracle and back to
+          the user&rsquo;s screen or inbox:</p>
+
+        <h3>Flow A &mdash; Customer Self-Registration</h3>
+        <div class="flow-diagram">
+          <div class="flow-row">
+            <div class="flow-box ui"><strong>Previous</strong><span>User submits RegisterPage form</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box sec"><strong>Gate</strong><span>PermitAll + 6/min IP limit</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box svc"><strong>Current</strong><span>Normalize &bull; Uniqueness &bull; Hash</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box db"><strong>Persist</strong><span>CUSTOMERS + CUSTOMER_ROLES</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box svc"><strong>Next</strong><span>201 Created + OTP phase</span></div>
+          </div>
+        </div>
+        <ol>
+          <li><strong>Previous:</strong> <code>RegisterPage.jsx#handleRegister</code> verifies
+            <code>password === confirmPassword</code>, trims inputs, uppercases PAN, and calls
+            <code>authApi.registerCustomer</code> &rarr; <code>POST /api/customers/register</code>.</li>
+          <li><strong>Gate:</strong> <code>SecurityConfig</code> permits this <code>POST</code> publicly.
+            <code>LoginRateLimitInterceptor</code> classifies it as a strict path (6 req/min/IP). Spring MVC runs
+            <code>@Valid</code> on <code>CustomerRegistrationRequest</code>.</li>
+          <li><strong>Current:</strong> <code>CustomerService#registerCustomer</code> normalizes email (lowercase), PAN
+            (uppercase), computes <code>hashAadhaar(aadhaar)</code>, checks <code>existsByEmailIgnoreCase</code>,
+            <code>existsByMobileNumber</code>, <code>existsByPanNumber</code>, and <code>existsByAadhaarHash</code>.
+            Throws <code>409</code> on any collision.</li>
+          <li><strong>Persist:</strong> Encodes password via BCrypt(12), sets
+            <code>aadhaarLast4 = aadhaar.substring(8)</code>, sets <code>PENDING_VERIFICATION</code>,
+            <code>emailVerified = false</code>, <code>mobileVerified = false</code>, saves <code>Customer</code>, then
+            saves <code>CustomerRole(customerId, "CUSTOMER")</code>.</li>
+          <li><strong>Next:</strong> Calls <code>otpService.sendRegistrationVerificationOtp(customerId)</code> (purpose
+            <code>REGISTER_EMAIL_VERIFY</code>, 5-min expiry, BCrypt-hashed code, async dispatch). Returns HTTP
+            <code>201 Created</code> with <code>verificationOtpId</code> and <code>maskedEmail</code>. UI flips
+            <code>phase</code> to <code>'verify'</code>.</li>
+        </ol>
+
+        <h3>Flow B &mdash; Email OTP Account Activation</h3>
+        <ol>
+          <li><strong>Previous:</strong> User reads the 6-digit OTP from email (or clicks &ldquo;View Sandbox
+            Inbox&rdquo; calling <code>GET /api/auth/sandbox-inbox?email=...</code>) and submits the verify form.</li>
+          <li><strong>Current:</strong> <code>RegisterPage.jsx#handleVerify</code> calls
+            <code>POST /api/auth/verify-registration</code> (<code>AuthController</code> &rarr;
+            <code>AuthService#verifyRegistrationEmail</code>). It loads the customer by normalized email, calls
+            <code>otpService.verifyAndConsumeOtp(customerId, PURPOSE_REGISTER_EMAIL, otpId, otpCode)</code> (verifies
+            BCrypt hash, expiry, max 3 attempts, and stamps <code>usedAt</code>).</li>
+          <li><strong>Next:</strong> Flips <code>emailVerified = true</code> and <code>accountStatus = "ACTIVE"</code>,
+            persists to Oracle, sends &ldquo;Welcome to FinCore&rdquo; alert via <code>recordSecurityAlert</code>, and
+            React redirects to <code>/login</code> after ~1.2 seconds. <em>(Note: If the user tries to log in before
+              this step, <code>AuthService#authenticate</code> blocks them with generic 401 and audits
+              <code>EMAIL_NOT_VERIFIED</code>.)</em></li>
+        </ol>
+
+        <h3>Flow C &mdash; Authenticated Profile &amp; Partial KYC Update</h3>
+        <ol>
+          <li><strong>Previous:</strong> <code>ProfilePage.jsx</code> mounts &rarr; calls <code>fetchProfile()</code>
+            (<code>GET /api/customers/profile</code>) with Bearer JWT. On save, <code>handleSaveProfile</code> calls
+            <code>PUT /api/customers/profile</code> with trimmed <code>fullName</code> and optional
+            <code>panNumber</code>/<code>aadhaarNumber</code>.</li>
+          <li><strong>Current:</strong> <code>CustomerController</code> checks <code>hasRole('CUSTOMER')</code> and
+            reads <code>customerId = Long.valueOf(jwt.getSubject())</code>. <code>CustomerService#updateProfile</code>
+            always updates <code>fullName</code>; it validates &amp; updates PAN only if non-blank and <em>changed</em>,
+            and hashes/checks/updates Aadhaar only if non-blank and its hash differs from
+            <code>customer.getAadhaarHash()</code>.</li>
+          <li><strong>Next:</strong> Saves entity (<code>@PreUpdate</code> bumps <code>UPDATED_AT</code>), emits
+            <code>"FinCore Profile Updated"</code> security alert, and returns <code>CustomerProfileResponse</code> with
+            masked values. React updates state and clears the raw <code>panNumber</code> and <code>aadhaarNumber</code>
+            input fields so sensitive digits vanish from DOM memory.</li>
+        </ol>
+
+        <h3>Flow D &mdash; Two-Step Email Change (OTP Verified)</h3>
+        <ol>
+          <li><strong>Step 1 (<code>POST /api/customers/profile/email/send-otp</code>):</strong> Validates email format,
+            confirms <code>!newEmail.equalsIgnoreCase(current)</code> (else <code>400</code>), confirms
+            <code>!existsByEmailIgnoreCase(newEmail)</code> (else <code>409</code>), then invokes
+            <code>otpService.sendEmailChangeOtp(customerId, newEmail)</code> which stores <code>newEmail</code> inside
+            <code>OTP_VERIFICATIONS.DESTINATION</code> and dispatches the OTP strictly to the <em>new</em> email
+            address.</li>
+          <li><strong>Step 2 (<code>POST /api/customers/profile/email/verify</code>):</strong> Client submits only
+            <code>{ otpId, otpCode }</code> &mdash; notice <strong>no email field is accepted in Step 2!</strong>
+            <code>CustomerService#confirmEmailChange</code> calls <code>verifyAndConsumeOtpReturnDestination(...)</code>
+            to validate/consume the OTP and retrieve the server-stored <code>newEmail</code>. Re-checks
+            <code>existsByEmailIgnoreCase(newEmail)</code> against concurrent races, captures <code>oldEmail</code>,
+            updates <code>email = newEmail</code> and <code>emailVerified = true</code>.</li>
+          <li><strong>Next Alert:</strong> Fires <code>"FinCore Email Address Changed"</code> security alert to
+            <strong><code>oldEmail</code></strong> (the previous owner address) with the <em>masked</em> new email, so a
+            hijacked session leaves an unmistakable trail for the real customer.</li>
+        </ol>
+
+        <h3>Flow E &mdash; Two-Step Mobile Change (OTP Verified)</h3>
+        <ol>
+          <li><strong>Step 1 (<code>POST /api/customers/profile/mobile/send-otp</code>):</strong> Rejects identical
+            number (<code>400</code>) or number already linked to another customer (<code>409</code>). Calls
+            <code>otpService.sendMobileChangeOtp(customerId, newMobile)</code>, storing <code>newMobile</code> as
+            <code>DESTINATION</code> and passing <code>smsDestination = newMobile</code> (while also sending email copy
+            to current registered email inside <code>sendOtpToDestination</code>).</li>
+          <li><strong>Step 2 (<code>POST /api/customers/profile/mobile/verify</code>):</strong> Calls
+            <code>verifyAndConsumeOtpReturnDestination</code> for <code>PURPOSE_PROFILE_MOBILE_CHANGE</code>, re-checks
+            <code>existsByMobileNumber(newMobile)</code>, sets <code>mobileNumber = newMobile</code> and
+            <code>mobileVerified = true</code>, and fires <code>"FinCore Mobile Number Changed"</code> alert to
+            <code>saved.getEmail()</code> containing <code>OtpService.maskPhone(newMobile)</code>.</li>
+        </ol>
+      </section>
+
+      <!-- SECTION 5 -->
+      <section id="sec-5" class="doc-section">
+        <div class="sec-header"><span class="sec-num">5</span>
+          <h2>Oracle Database Design &amp; SQL Deep Dive</h2>
+        </div>
+        <p>
+          FinCore runs on <strong>Oracle 23ai Free</strong> (<code>FINCORE_APP</code> schema). Rather than recreating
+          <code>CUSTOMERS</code>
+          from scratch on every sprint, the table evolved safely across <code>module2_auth_hardening.sql</code> and
+          <code>module1_profile_kyc.sql</code>.
+          Understanding the exact column types, indexes, and constraint clauses is a staple Oracle/backend interview
+          topic.
+        </p>
+
+        <h3><code>CUSTOMERS</code> Table Schema (Identity + KYC + Verification + Lockout)</h3>
+        <table>
+          <thead>
+            <tr>
+              <th>Column</th>
+              <th>Oracle Type</th>
+              <th>Nullable / Default</th>
+              <th>Purpose &amp; Constraint</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>CUSTOMER_ID</code></td>
+              <td><code>NUMBER(19)</code></td>
+              <td>NOT NULL (IDENTITY PK)</td>
+              <td>Surrogate primary key referenced by <code>CUSTOMER_ROLES</code>, <code>BANK_ACCOUNTS</code>,
+                <code>REFRESH_TOKENS</code>, <code>OTP_VERIFICATIONS</code>.</td>
+            </tr>
+            <tr>
+              <td><code>FULL_NAME</code></td>
+              <td><code>VARCHAR2(100)</code></td>
+              <td>NOT NULL</td>
+              <td>Trimmed customer legal name.</td>
+            </tr>
+            <tr>
+              <td><code>EMAIL</code></td>
+              <td><code>VARCHAR2(150)</code></td>
+              <td>NOT NULL</td>
+              <td>Stored lowercased; JPA <code>@Column(unique = true)</code> (<code>UK_CUSTOMERS_EMAIL</code>
+                uniqueness).</td>
+            </tr>
+            <tr>
+              <td><code>PASSWORD_HASH</code></td>
+              <td><code>VARCHAR2(255)</code></td>
+              <td>NOT NULL</td>
+              <td>BCrypt(12) modular crypt hash (60 chars stored in 255-char column for future algo upgrades like
+                Argon2id).</td>
+            </tr>
+            <tr>
+              <td><code>MOBILE_NUMBER</code></td>
+              <td><code>VARCHAR2(15)</code></td>
+              <td>NULL (required on new reg)</td>
+              <td>10&ndash;15 digits; <code>UK_CUSTOMERS_MOBILE</code> via <code>IDX_CUSTOMERS_MOBILE</code>
+                (<code>ENABLE NOVALIDATE</code>).</td>
+            </tr>
+            <tr>
+              <td><code>ACCOUNT_STATUS</code></td>
+              <td><code>VARCHAR2(20)</code></td>
+              <td>NOT NULL (<code>'PENDING_VERIFICATION'</code>)</td>
+              <td><code>CHK_CUSTOMER_STATUS</code>: <code>PENDING_VERIFICATION | ACTIVE | BLOCKED | CLOSED</code>.</td>
+            </tr>
+            <tr>
+              <td><code>EMAIL_VERIFIED</code></td>
+              <td><code>NUMBER(1)</code></td>
+              <td>NOT NULL DEFAULT 0</td>
+              <td>Oracle boolean idiom (<code>0/1</code>); <code>CHK_CUSTOMERS_EMAIL_VER</code> enforces
+                <code>IN (0, 1)</code>.</td>
+            </tr>
+            <tr>
+              <td><code>MOBILE_VERIFIED</code></td>
+              <td><code>NUMBER(1)</code></td>
+              <td>NOT NULL DEFAULT 0</td>
+              <td>Oracle boolean idiom (<code>0/1</code>); <code>CHK_CUSTOMERS_MOB_VER</code> enforces
+                <code>IN (0, 1)</code>.</td>
+            </tr>
+            <tr>
+              <td><code>PAN_NUMBER</code></td>
+              <td><code>VARCHAR2(10)</code></td>
+              <td>NULL</td>
+              <td>Uppercased 10-char PAN; <code>UK_CUSTOMERS_PAN</code> via <code>IDX_CUSTOMERS_PAN</code>
+                (<code>ENABLE NOVALIDATE</code>).</td>
+            </tr>
+            <tr>
+              <td><code>AADHAAR_HASH</code></td>
+              <td><code>VARCHAR2(64)</code></td>
+              <td>NULL</td>
+              <td>64-char lowercase SHA-256 hex digest; <code>UK_CUSTOMERS_AADHAAR</code> via
+                <code>IDX_CUSTOMERS_AADHAAR_HASH</code>.</td>
+            </tr>
+            <tr>
+              <td><code>AADHAAR_LAST4</code></td>
+              <td><code>VARCHAR2(4)</code></td>
+              <td>NULL</td>
+              <td>Last 4 digits solely to render <code>XXXX-XXXX-1234</code> without storing raw Aadhaar.</td>
+            </tr>
+            <tr>
+              <td><code>FAILED_LOGIN_ATTEMPTS</code></td>
+              <td><code>NUMBER</code></td>
+              <td>NOT NULL DEFAULT 0</td>
+              <td>Atomically incremented by native SQL <code>CASE</code> in
+                <code>CustomerRepository#recordFailedLogin</code>.</td>
+            </tr>
+            <tr>
+              <td><code>LOCKED_UNTIL</code></td>
+              <td><code>TIMESTAMP</code></td>
+              <td>NULL</td>
+              <td>Set on 5th consecutive failed password attempt (Module 02 lockout engine).</td>
+            </tr>
+            <tr>
+              <td><code>PASSWORD_CHANGED_AT</code></td>
+              <td><code>TIMESTAMP</code></td>
+              <td>NULL</td>
+              <td>Updated on password reset/change for audit trail and future token-age checks.</td>
+            </tr>
+            <tr>
+              <td><code>CREATED_AT</code> / <code>UPDATED_AT</code></td>
+              <td><code>TIMESTAMP</code></td>
+              <td>NOT NULL DEFAULT SYSTIMESTAMP</td>
+              <td>Managed automatically by JPA <code>@PrePersist</code> and <code>@PreUpdate</code> hooks.</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h3>Actual Migration SQL from Repository</h3>
+        <pre><code>-- From src/main/resources/db/module1_profile_kyc.sql
+ALTER TABLE CUSTOMERS ADD (
+    PAN_NUMBER       VARCHAR2(10)  NULL,
+    AADHAAR_HASH     VARCHAR2(64)  NULL,
+    AADHAAR_LAST4    VARCHAR2(4)   NULL,
+    MOBILE_VERIFIED  NUMBER(1)     DEFAULT 0 NOT NULL
+);
+
+ALTER TABLE CUSTOMERS ADD CONSTRAINT CHK_CUSTOMERS_MOB_VER
+    CHECK (MOBILE_VERIFIED IN (0, 1));
+
+-- Non-unique index + ENABLE NOVALIDATE enforces uniqueness on NEW writes while ignoring legacy rows
+CREATE INDEX IDX_CUSTOMERS_PAN ON CUSTOMERS (PAN_NUMBER);
+CREATE INDEX IDX_CUSTOMERS_AADHAAR_HASH ON CUSTOMERS (AADHAAR_HASH);
+
+ALTER TABLE CUSTOMERS ADD CONSTRAINT UK_CUSTOMERS_PAN
+    UNIQUE (PAN_NUMBER) USING INDEX IDX_CUSTOMERS_PAN ENABLE NOVALIDATE;
+
+ALTER TABLE CUSTOMERS ADD CONSTRAINT UK_CUSTOMERS_AADHAAR
+    UNIQUE (AADHAAR_HASH) USING INDEX IDX_CUSTOMERS_AADHAAR_HASH ENABLE NOVALIDATE;
+
+-- Composite index makes countByCustomerIdAndPurposeAndCreatedAtAfter an index range scan
+CREATE INDEX IDX_OTP_RATE_LIMIT ON OTP_VERIFICATIONS (CUSTOMER_ID, PURPOSE, CREATED_AT);</code></pre>
+
+        <pre><code>-- From src/main/resources/db/module2_auth_hardening.sql (CUSTOMERS &amp; RBAC excerpt)
+ALTER TABLE CUSTOMERS DROP CONSTRAINT CHK_CUSTOMER_STATUS;
+ALTER TABLE CUSTOMERS ADD CONSTRAINT CHK_CUSTOMER_STATUS
+    CHECK (ACCOUNT_STATUS IN ('PENDING_VERIFICATION', 'ACTIVE', 'BLOCKED', 'CLOSED'));
+
+ALTER TABLE CUSTOMERS ADD CONSTRAINT CHK_CUSTOMERS_EMAIL_VER
+    CHECK (EMAIL_VERIFIED IN (0, 1));
+
+UPDATE CUSTOMERS SET EMAIL_VERIFIED = 1 WHERE EMAIL_VERIFIED = 0;  -- backfill legacy dev users
+
+CREATE INDEX IDX_CUSTOMERS_MOBILE ON CUSTOMERS (MOBILE_NUMBER);
+ALTER TABLE CUSTOMERS ADD CONSTRAINT UK_CUSTOMERS_MOBILE
+    UNIQUE (MOBILE_NUMBER) USING INDEX IDX_CUSTOMERS_MOBILE ENABLE NOVALIDATE;
+
+CREATE TABLE CUSTOMER_ROLES (
+    CUSTOMER_ID  NUMBER(19)    NOT NULL,
+    ROLE_NAME    VARCHAR2(30)  NOT NULL,
+    ASSIGNED_AT  TIMESTAMP     DEFAULT SYSTIMESTAMP NOT NULL,
+    CONSTRAINT PK_CUSTOMER_ROLES PRIMARY KEY (CUSTOMER_ID, ROLE_NAME),
+    CONSTRAINT FK_CR_CUSTOMER    FOREIGN KEY (CUSTOMER_ID) REFERENCES CUSTOMERS (CUSTOMER_ID),
+    CONSTRAINT FK_CR_ROLE        FOREIGN KEY (ROLE_NAME)   REFERENCES ROLES (ROLE_NAME)
+);</code></pre>
+
+        <div class="card-grid">
+          <div class="info-card amber">
+            <h4>Why <code>ENABLE NOVALIDATE</code> + Non-Unique Index?</h4>
+            <p>In Oracle, adding a plain <code>UNIQUE</code> constraint (<code>ENABLE VALIDATE</code>) scans all
+              existing rows and fails immediately if two legacy dev rows share a mobile number. Pairing a
+              <strong>non-unique index</strong> with <code>ENABLE NOVALIDATE</code> skips retro-scanning old rows while
+              strictly rejecting any future duplicate <code>INSERT</code> or <code>UPDATE</code> &mdash; zero-downtime
+              migration safety. Plus, Oracle allows multiple <code>NULL</code>s in a unique index, so legacy rows with
+              <code>NULL</code> PAN/Aadhaar never collide.</p>
+          </div>
+          <div class="info-card purple">
+            <h4><code>AADHAAR_HASH</code> vs <code>AADHAAR_LAST4</code></h4>
+            <p>Why keep two columns? Because a one-way hash cannot be reversed to render <code>XXXX-XXXX-9012</code> in
+              <code>ProfilePage.jsx</code>! <code>AADHAAR_HASH</code> answers &ldquo;has anyone already registered this
+              Aadhaar?&rdquo; in <code>O(log N)</code> via the B-tree index <code>IDX_CUSTOMERS_AADHAAR_HASH</code>,
+              while <code>AADHAAR_LAST4</code> satisfies banking UI masking UX without ever storing the 12 raw digits.
+              And why <code>NUMBER(1)</code> instead of <code>BOOLEAN</code>? Legacy Oracle SQL/JPA compatibility across
+              drivers and tools.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 6 -->
+      <section id="sec-6" class="doc-section">
+        <div class="sec-header"><span class="sec-num">6</span>
+          <h2>Complete REST API Contract Reference</h2>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>Method</th>
+              <th>Endpoint</th>
+              <th>Auth &amp; Role</th>
+              <th>Rate Limit</th>
+              <th>Success Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><span class="badge badge-post">POST</span></td>
+              <td><code>/api/customers/register</code></td>
+              <td>Public (<code>permitAll</code>)</td>
+              <td>6 req/min/IP + OTP caps</td>
+              <td><code>201 Created</code></td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-get">GET</span></td>
+              <td><code>/api/customers/profile</code></td>
+              <td>JWT + <code>ROLE_CUSTOMER</code></td>
+              <td>Standard</td>
+              <td><code>200 OK</code></td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-put">PUT</span></td>
+              <td><code>/api/customers/profile</code></td>
+              <td>JWT + <code>ROLE_CUSTOMER</code></td>
+              <td>Standard</td>
+              <td><code>200 OK</code></td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-post">POST</span></td>
+              <td><code>/api/customers/profile/email/send-otp</code></td>
+              <td>JWT + <code>ROLE_CUSTOMER</code></td>
+              <td>6 req/min/IP + 30s/5hr OTP</td>
+              <td><code>200 OK</code></td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-post">POST</span></td>
+              <td><code>/api/customers/profile/email/verify</code></td>
+              <td>JWT + <code>ROLE_CUSTOMER</code></td>
+              <td>Max 3 OTP attempts</td>
+              <td><code>200 OK</code></td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-post">POST</span></td>
+              <td><code>/api/customers/profile/mobile/send-otp</code></td>
+              <td>JWT + <code>ROLE_CUSTOMER</code></td>
+              <td>6 req/min/IP + 30s/5hr OTP</td>
+              <td><code>200 OK</code></td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-post">POST</span></td>
+              <td><code>/api/customers/profile/mobile/verify</code></td>
+              <td>JWT + <code>ROLE_CUSTOMER</code></td>
+              <td>Max 3 OTP attempts</td>
+              <td><code>200 OK</code></td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h3>Sample Request &amp; Response Payloads</h3>
+        <pre><code>// POST /api/customers/register  --&gt;  201 Created
+// Request:
+{
+  "fullName": "Tejas Sharma",
+  "email": "tejas@example.com",
+  "password": "StrongPassword123!",
+  "mobileNumber": "9876543210",
+  "panNumber": "ABCDE1234F",
+  "aadhaarNumber": "123456789012"
+}
+
+// Response (no passwordHash, panNumber, or aadhaarHash!):
+{
+  "customerId": 101,
+  "fullName": "Tejas Sharma",
+  "email": "tejas@example.com",
+  "mobileNumber": "9876543210",
+  "accountStatus": "PENDING_VERIFICATION",
+  "emailVerified": false,
+  "verificationOtpId": 42,
+  "maskedEmail": "t***@example.com",
+  "message": "Registration successful. Please verify the OTP sent to t***@example.com",
+  "createdAt": "2026-12-25T15:40:12.418"
+}</code></pre>
+
+        <pre><code>// GET /api/customers/profile  --&gt;  200 OK (masked KYC only)
+{
+  "customerId": 101,
+  "fullName": "Tejas Sharma",
+  "email": "tejas@example.com",
+  "emailVerified": true,
+  "mobileNumber": "9876543210",
+  "mobileVerified": true,
+  "maskedPan": "XXXXXX234F",
+  "maskedAadhaar": "XXXX-XXXX-9012",
+  "accountStatus": "ACTIVE",
+  "createdAt": "2026-12-25T15:40:12.418",
+  "updatedAt": "2026-12-25T15:45:03.902"
+}
+
+// POST /api/customers/profile/email/send-otp  --&gt;  { "newEmail": "new@example.com" }
+// Response: { "otpId": 88, "maskedDestination": "n***@example.com", "expiresInSeconds": 300, "message": "OTP sent to n***@example.com" }
+
+// POST /api/customers/profile/email/verify  --&gt;  { "otpId": 88, "otpCode": "482910" }
+// Response: updated CustomerProfileResponse with emailVerified: true</code></pre>
+
+        <h3>HTTP Error Code Matrix (via <code>GlobalExceptionHandler</code> &amp; Interceptor)</h3>
+        <table>
+          <thead>
+            <tr>
+              <th>HTTP Code</th>
+              <th>Trigger Condition</th>
+              <th>Handler / Header</th>
+              <th>Sample JSON <code>message</code></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>400 Bad Request</code></td>
+              <td>Invalid regex (PAN/Aadhaar/password/OTP), blank name, same email/mobile, wrong/expired/used OTP</td>
+              <td><code>handleValidation</code> / <code>handleIllegalArgument</code> / <code>handleOtpException</code>
+              </td>
+              <td><code>"Validation failed"</code> + populated <code>validationErrors</code> map</td>
+            </tr>
+            <tr>
+              <td><code>401 Unauthorized</code></td>
+              <td>Missing, malformed, or expired Bearer JWT on any <code>/api/customers/profile/**</code> call</td>
+              <td>Spring Security OAuth2 Resource Server</td>
+              <td>Empty / WWW-Authenticate header (triggers React <code>401</code> auto-refresh)</td>
+            </tr>
+            <tr>
+              <td><code>409 Conflict</code></td>
+              <td>Duplicate email, mobile, PAN, Aadhaar hash, or concurrent Oracle constraint violation</td>
+              <td><code>DuplicateEmailException</code> / <code>DuplicateMobileException</code> /
+                <code>DataIntegrityViolationException</code></td>
+              <td><code>"An account with this PAN number already exists"</code> or
+                <code>"The request conflicts with existing data"</code></td>
+            </tr>
+            <tr>
+              <td><code>429 Too Many Requests</code></td>
+              <td>&gt;6 req/min/IP on register or <code>send-otp</code>, &lt;30s OTP resend cooldown, or &gt;5
+                OTPs/hour/purpose</td>
+              <td><code>LoginRateLimitInterceptor</code> / <code>handleOtpRateLimit</code> + <code>Retry-After</code>
+              </td>
+              <td><code>"Please wait 19 seconds before requesting another OTP"</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- SECTION 7 -->
+      <section id="sec-7" class="doc-section">
+        <div class="sec-header"><span class="sec-num">7</span>
+          <h2>Deep Code &amp; Concept Breakdown</h2>
+        </div>
+
+        <h3>1. Strong <code>@Valid</code> Regexes &amp; BCrypt 72-Byte Limit</h3>
+        <pre><code>// CustomerRegistrationRequest.java (lines 34-62)
+@Size(min = 12, max = 72, message = "Password must be between 12 and 72 characters")
+@Pattern(
+    regexp = "^(?=.*[a-z])(?=.*[A-Z])(?=.*\\d)(?=.*[^A-Za-z0-9]).{12,72}$",
+    message = "Password must include uppercase, lowercase, a number, and a special character"
+)
+String password,
+
+@Pattern(regexp = "^[A-Za-z]{5}[0-9]{4}[A-Za-z]$",
+         message = "Enter a valid 10-character PAN (e.g. ABCDE1234F)")
+String panNumber,
+
+@Pattern(regexp = "^[0-9]{12}$",
+         message = "Aadhaar number must be exactly 12 digits")
+String aadhaarNumber</code></pre>
+        <p><strong>Why <code>max = 72</code>?</strong> BCrypt silently truncates input beyond 72 bytes. Capping at 72
+          chars prevents users from thinking a 120-character passphrase is fully validated and guards against CPU-DoS
+          payloads. In <code>UpdateProfileRequest</code>, PAN and Aadhaar regexes prepend <code>^$|</code> so clients
+          can send <code>""</code> to update only <code>fullName</code> without failing validation.</p>
+
+        <h3>2. BCrypt(12) &amp; Transactional RBAC Role Assignment</h3>
+        <pre><code>// SecurityConfig.java
+@Bean
+public PasswordEncoder passwordEncoder() {
+    return new BCryptPasswordEncoder(12); // ~2^12 key expansion rounds, per-password random salt
+}
+
+// CustomerService.java#registerCustomer (@Transactional)
+Customer savedCustomer = customerRepository.save(customer);
+customerRoleRepository.save(new CustomerRole(savedCustomer.getCustomerId(), DEFAULT_ROLE)); // "CUSTOMER"
+OtpSendResponse otp = otpService.sendRegistrationVerificationOtp(savedCustomer.getCustomerId());</code></pre>
+        <p><strong>Why <code>@Transactional</code> matters here:</strong> If
+          <code>customerRoleRepository.save(...)</code> or <code>otpService.sendRegistrationVerificationOtp(...)</code>
+          throws a runtime exception (e.g. DB constraint or rate limit), Spring rolls back the entire transaction so you
+          never end up with a half-created orphan <code>CUSTOMERS</code> row lacking a role or OTP. Note that outbound
+          SMTP/SMS executes in <code>@Async</code> inside <code>NotificationService</code>, keeping the DB transaction
+          short.</p>
+
+        <h3>3. Deterministic SHA-256 Aadhaar Hashing vs Bcrypt</h3>
+        <pre><code>// CustomerService.java (lines 262-279)
+private String maskPan(String pan) {
+    if (pan == null || pan.length() != 10) return null;
+    return "XXXXXX" + pan.substring(6); // e.g. ABCDE1234F -&gt; XXXXXX234F
+}
+
+public static String hashAadhaar(String aadhaar) {
+    try {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] digest = md.digest(aadhaar.trim().getBytes(StandardCharsets.UTF_8));
+        return HexFormat.of().formatHex(digest); // 64-char lowercase hex
+    } catch (NoSuchAlgorithmException e) {
+        throw new IllegalStateException("SHA-256 not available", e);
+    }
+}</code></pre>
+        <p><strong>Why SHA-256 here and BCrypt for passwords?</strong> BCrypt generates a <em>random salt</em> per call
+          &mdash; essential for passwords so identical passwords never match, which would <strong>break</strong>
+          <code>existsByAadhaarHash(...)</code> and Oracle&rsquo;s <code>UK_CUSTOMERS_AADHAAR</code> index! Aadhaar
+          uniqueness requires a <em>deterministic</em> digest so two registrations with the same 12 digits produce the
+          exact same 64-char hash. (See Section 8 for the KMS HMAC pepper upgrade.)</p>
+
+        <h3>4. Why Two-Step OTP Change Binds Destination Server-Side</h3>
+        <pre><code>// CustomerService.java (lines 189-209)
+@Transactional
+public CustomerProfileResponse confirmEmailChange(Long customerId, ConfirmEmailChangeDto req) {
+    Customer customer = findCustomer(customerId);
+    // Reads the destination stored in OTP_VERIFICATIONS during Step 1 — client cannot swap it!
+    String newEmail = otpService.verifyAndConsumeOtpReturnDestination(
+            customerId, OtpService.PURPOSE_PROFILE_EMAIL_CHANGE, req.otpId(), req.otpCode());
+
+    if (customerRepository.existsByEmailIgnoreCase(newEmail)) {
+        throw new DuplicateEmailException("An account with this email already exists");
+    }
+
+    String oldEmail = customer.getEmail();
+    customer.setEmail(newEmail);
+    customer.setEmailVerified(true);
+    Customer saved = customerRepository.save(customer);
+
+    otpService.recordSecurityAlert(
+            customerId, oldEmail, "FinCore Email Address Changed",
+            "Your FinCore registered email was updated to " + OtpService.maskEmail(newEmail) + ".");
+    return toProfileResponse(saved);
+}</code></pre>
+        <p><strong>Security insight:</strong> In addition to blocking destination-swap attacks, notice how
+          <code>OtpService</code> enforces <strong>purpose isolation</strong> (<code>PURPOSE_PROFILE_EMAIL_CHANGE</code>
+          vs <code>PURPOSE_LOGIN_OTP</code> vs <code>PURPOSE_ACCOUNT_UNFREEZE</code>). An attacker cannot replay a login
+          OTP to hijack the customer&rsquo;s email address.</p>
+      </section>
+
+      <!-- SECTION 8 -->
+      <section id="sec-8" class="doc-section">
+        <div class="sec-header"><span class="sec-num">8</span>
+          <h2>Security, Attack Vectors Prevented &amp; Distributed Scale Trade-offs</h2>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>Threat / Risk</th>
+              <th>Current Defense in FinCore</th>
+              <th>Honest Trade-off / Production Upgrade</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Spam / Bot Registrations</strong></td>
+              <td><code>LoginRateLimitInterceptor</code> caps <code>POST /api/customers/register</code> at 6 req/min/IP
+                + OTP cooldown (30s) &amp; hourly cap (5/hr).</td>
+              <td>In-memory <code>ConcurrentHashMap</code> resets on restart and is per-pod. Upgrade to <strong>Redis +
+                  Lua sliding window</strong> + Cloudflare Turnstile / CAPTCHA at the edge.</td>
+            </tr>
+            <tr>
+              <td><strong>Duplicate Account Race (TOCTOU)</strong></td>
+              <td>Service checks <code>existsBy*</code> + Oracle unique constraints (<code>UK_CUSTOMERS_*</code>) +
+                <code>GlobalExceptionHandler</code> catches <code>DataIntegrityViolationException</code> &rarr;
+                <code>409</code>.</td>
+              <td>Clean 409 UX even under concurrent inserts. Split reused <code>DuplicateMobileException</code> into
+                explicit <code>DuplicatePanException</code> &amp; <code>DuplicateAadhaarException</code> (or
+                <code>DuplicateCustomerFieldException</code>) for semantic clarity.</td>
+            </tr>
+            <tr>
+              <td><strong>Email / Mobile / PAN Enumeration</strong></td>
+              <td><code>AuthService</code> uses dummy BCrypt + generic messages on login/forgot-password.
+                <em>However</em>, registration currently returns explicit <code>409</code> messages per field.</td>
+              <td>Explicit <code>409</code> is a deliberate UX vs security trade-off on onboarding forms. Strict
+                regulated banks optionally reply &ldquo;Check your email to continue&rdquo; on registration and send an
+                &ldquo;already registered&rdquo; email privately.</td>
+            </tr>
+            <tr>
+              <td><strong>Aadhaar Offline Brute-Force</strong></td>
+              <td>Raw Aadhaar is never persisted; only SHA-256 hex + last 4 digits are stored.</td>
+              <td>Because a 12-digit number has only 10<sup>12</sup> (~40 bits) possibilities, <strong>unsalted
+                  SHA-256</strong> is brute-forceable if the DB leaks. Upgrade to <strong>HMAC-SHA-256</strong> with a
+                secret pepper managed in <strong>AWS KMS / HashiCorp Vault</strong> (plus Aadhaar Data Vault
+                tokenization per UIDAI).</td>
+            </tr>
+            <tr>
+              <td><strong>IDOR on Profile APIs</strong></td>
+              <td>No <code>customerId</code> accepted in URL or JSON body; derived strictly from verified JWT
+                <code>sub</code> claim + <code>@PreAuthorize("hasRole('CUSTOMER')")</code>.</td>
+              <td>Eliminates horizontal privilege escalation across customers.</td>
+            </tr>
+            <tr>
+              <td><strong>Email/Mobile Account Takeover</strong></td>
+              <td>2-step OTP sent to <em>new</em> channel, server-bound <code>destination</code>, purpose-scoped BCrypt
+                OTP, security alert sent to <em>old</em> email.</td>
+              <td>Add step-up re-authentication (current password) before changing email/mobile for even higher
+                assurance; consider revoking refresh tokens on email change.</td>
+            </tr>
+            <tr>
+              <td><strong>Schema Drift &amp; Manual SQL</strong></td>
+              <td>Hand-authored idempotent-ish scripts in <code>src/main/resources/db/</code> using
+                <code>ENABLE NOVALIDATE</code> for legacy rows.</td>
+              <td>Adopt <strong>Flyway or Liquibase</strong> in CI/CD for checksum-verified, repeatable migrations
+                across dev/staging/prod.</td>
+            </tr>
+            <tr>
+              <td><strong>Lost Alerts on JVM Crash</strong></td>
+              <td><code>@Async</code> thread pool dispatches email/SMS after saving <code>CUSTOMERS</code>.</td>
+              <td>Upgrade to <strong>Transactional Outbox + Kafka</strong> so registration events and OTP dispatches
+                guarantee at-least-once delivery with retries &amp; DLQ.</td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="callout warn">
+          <strong>Subtle Spring Gotcha (<code>@Transactional</code> + <code>@Async</code>):</strong> In
+          <code>registerCustomer()</code>,
+          calling <code>otpService.sendRegistrationVerificationOtp()</code> triggers
+          <code>notificationService.dispatchOtpAsync()</code>
+          <em>before</em> the enclosing transaction commits. Under heavy load, a fast async worker could run before
+          Oracle commits the new row.
+          At scale, publish an application event handled by
+          <code>@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)</code> or use the Transactional
+          Outbox pattern.
+        </div>
+      </section>
+
+      <!-- SECTION 9 -->
+      <section id="sec-9" class="doc-section">
+        <div class="sec-header"><span class="sec-num">9</span>
+          <h2>Testing Strategy &amp; Postman Verification Checklist</h2>
+        </div>
+        <h3>What <code>CustomerServiceTest.java</code> Actually Tests (4 Mockito Unit Tests)</h3>
+        <ul>
+          <li><code>registerCustomer_shouldHashAadhaarNormalizePanAndSendOtp</code> &mdash; verifies trimming
+            (<code>"  Tejas Sharma "</code>), email lowercasing (<code>"tejas@example.com"</code>), PAN uppercasing
+            (<code>"ABCDE1234F"</code>), <code>PENDING_VERIFICATION</code> default, <code>emailVerified == false</code>,
+            OTP ID propagation (<code>42L</code>), <code>customerRoleRepository.save(...)</code>, and
+            <code>otpService.sendRegistrationVerificationOtp(...)</code>.</li>
+          <li><code>registerCustomer_shouldThrowOnDuplicateEmail</code> &mdash; asserts
+            <code>DuplicateEmailException</code> and verifies <code>customerRepository.save</code> is
+            <code>never()</code> called.</li>
+          <li><code>registerCustomer_shouldThrowOnDuplicateMobile</code> &mdash; asserts
+            <code>DuplicateMobileException</code> and verifies <code>save</code> is <code>never()</code> called.</li>
+          <li><code>registerCustomer_shouldThrowOnDuplicatePan</code> &mdash; asserts
+            <code>DuplicateMobileException</code> (reused for PAN conflict) and verifies <code>save</code> is
+            <code>never()</code> called.</li>
+        </ul>
+
+        <h3>High-Value Negative &amp; Boundary Cases to Add (Postman / JUnit / MockMvc)</h3>
+        <div class="card-grid">
+          <div class="info-card blue">
+            <h4>Validation &amp; Registration Gaps</h4>
+            <ul>
+              <li>Duplicate <strong>Aadhaar hash</strong> test in <code>CustomerServiceTest</code> (currently untested
+                branch).</li>
+              <li>BCrypt boundary: password length <strong>11</strong> (400), <strong>12</strong> (201),
+                <strong>72</strong> (201), <strong>73</strong> (400).</li>
+              <li>PAN regex edge cases: lowercase <code>abcde1234f</code> (201 normalized), 9 chars, digits in first 5
+                chars (400).</li>
+              <li>Aadhaar regex: 11 digits, 13 digits, alphabetic chars (400).</li>
+              <li>7th rapid <code>POST /api/customers/register</code> from same IP returns <strong>429</strong> with
+                <code>Retry-After</code>.</li>
+            </ul>
+          </div>
+          <div class="info-card green">
+            <h4>Profile &amp; Two-Step OTP Checklist</h4>
+            <ul>
+              <li><code>GET /api/customers/profile</code> with no JWT returns <strong>401</strong>; valid JWT returns
+                masked PAN/Aadhaar only (no <code>passwordHash</code> or <code>aadhaarHash</code>).</li>
+              <li><code>PUT /api/customers/profile</code> with <code>panNumber: ""</code> and
+                <code>aadhaarNumber: ""</code> updates name while preserving existing KYC values.</li>
+              <li>Email change Step 1 with same email &rarr; <strong>400</strong>; existing user&rsquo;s email &rarr;
+                <strong>409</strong>.</li>
+              <li>Email change Step 2 with OTP issued for <code>LOGIN_OTP</code> &rarr; <strong>400</strong> (purpose
+                isolation check).</li>
+              <li>Email change Step 2 with 4th wrong code &rarr; <strong>400</strong> max attempts exceeded; re-using
+                valid OTP &rarr; <strong>400</strong> already used.</li>
+              <li>Resend OTP inside 30s window &rarr; <strong>429</strong> + <code>Retry-After</code>; 6th OTP within 1
+                hour &rarr; <strong>429</strong>.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 10 -->
+      <section id="sec-10" class="doc-section">
+        <div class="sec-header"><span class="sec-num">10</span>
+          <h2>12 Senior Backend / Full-Stack Interview Q&amp;As</h2>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Security &bull; Cryptography</span>
+          <div class="qa-q">Q1. Why do you hash passwords with BCrypt(12) but hash Aadhaar numbers with SHA-256?</div>
+          <div class="qa-a">Passwords must be verified against a stored hash for a <em>known</em> user, so
+            BCrypt&rsquo;s random per-password salt and intentionally slow cost factor (2<sup>12</sup> rounds) prevent
+            rainbow tables and brute force. Aadhaar must support <strong>uniqueness lookup</strong> across all customers
+            (<code>existsByAadhaarHash</code> and Oracle&rsquo;s <code>UK_CUSTOMERS_AADHAAR</code> index), which
+            requires a <em>deterministic</em> output. However, because a 12-digit Aadhaar space is only 10<sup>12</sup>
+            values, plain SHA-256 can still be brute-forced offline if the DB leaks &mdash; in production I would
+            upgrade to <strong>HMAC-SHA-256 with a KMS-managed pepper</strong> (or UIDAI&rsquo;s Aadhaar Data Vault
+            tokenizer).</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Data Modeling &bull; Privacy</span>
+          <div class="qa-q">Q2. Why store both <code>AADHAAR_HASH</code> and <code>AADHAAR_LAST4</code> on
+            <code>CUSTOMERS</code>?</div>
+          <div class="qa-a">Because cryptographic hashes are one-way: once you discard the raw 12-digit number, you
+            cannot recover the last 4 digits to render <code>XXXX-XXXX-1234</code> on the customer profile screen.
+            Storing <code>AADHAAR_LAST4</code> separately supports UX masking and support verification while keeping raw
+            Aadhaar completely out of Oracle, logs, and API payloads.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Oracle DB &bull; Migrations</span>
+          <div class="qa-q">Q3. What does <code>UNIQUE (...) USING INDEX ... ENABLE NOVALIDATE</code> do, and why did
+            you use it?</div>
+          <div class="qa-a">In Oracle, a normal <code>ADD CONSTRAINT ... UNIQUE</code> defaults to
+            <code>ENABLE VALIDATE</code>, which scans the entire table and fails if legacy dev/test rows violate
+            uniqueness. Combining a <strong>non-unique index</strong> with <code>ENABLE NOVALIDATE</code> skips
+            validating historical rows while immediately enforcing uniqueness for all future <code>INSERT</code> and
+            <code>UPDATE</code> statements &mdash; enabling safe zero-downtime rollouts. Additionally, Oracle B-tree
+            unique indexes ignore rows where the column is <code>NULL</code>, so unmigrated customers without
+            PAN/Aadhaar never collide.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Concurrency &bull; Data Integrity</span>
+          <div class="qa-q">Q4. You already check <code>existsByEmailIgnoreCase()</code> in Java. Why keep unique
+            constraints in Oracle too?</div>
+          <div class="qa-a">The Java check is purely for user-friendly error messages, not correctness. Under concurrent
+            requests, Thread A and Thread B can both call <code>existsByEmailIgnoreCase()</code>, both get
+            <code>false</code>, and both proceed to <code>INSERT</code> (a classic <strong>TOCTOU race
+              condition</strong>). Oracle&rsquo;s unique constraint acts as the authoritative atomic gate; the losing
+            transaction raises <code>DataIntegrityViolationException</code>, which <code>GlobalExceptionHandler</code>
+            safely maps to HTTP <code>409 Conflict</code> without exposing raw constraint names.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">API Security &bull; Account Takeover</span>
+          <div class="qa-q">Q5. Walk through how your two-step email change prevents destination-swap and OTP-replay
+            attacks.</div>
+          <div class="qa-a">In Step 1 (<code>/profile/email/send-otp</code>), the backend validates uniqueness and
+            persists the requested <code>newEmail</code> inside <code>OTP_VERIFICATIONS.DESTINATION</code> while sending
+            the OTP strictly to that new inbox. In Step 2 (<code>/profile/email/verify</code>), the DTO accepts
+            <em>only</em> <code>{ otpId, otpCode }</code> &mdash; no email field!
+            <code>verifyAndConsumeOtpReturnDestination()</code> enforces ownership (<code>customerId</code> from JWT),
+            exact purpose match (<code>PROFILE_EMAIL_CHANGE</code>), expiry, max 3 attempts, single-use
+            (<code>usedAt</code>), and returns the <strong>server-stored destination</strong>. Finally, a security alert
+            is sent to the <em>old</em> email address so any hijacking attempt is immediately visible.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Spring Security &bull; IDOR</span>
+          <div class="qa-q">Q6. How do you guarantee Customer A can never read or modify Customer B&rsquo;s KYC profile?
+          </div>
+          <div class="qa-a">None of the profile routes accept a <code>customerId</code> path parameter or request body
+            field. Every handler is guarded with <code>@PreAuthorize("hasRole('CUSTOMER')")</code> and resolves the
+            target row solely via <code>Long.valueOf(jwt.getSubject())</code> from the cryptographically verified JWT.
+            That eliminates horizontal privilege escalation (IDOR) structurally rather than relying on manual ownership
+            <code>if</code> checks that someone might forget.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Validation &bull; BCrypt</span>
+          <div class="qa-q">Q7. Why is the maximum password length set to 72 characters in
+            <code>CustomerRegistrationRequest</code>?</div>
+          <div class="qa-a">BCrypt&rsquo;s underlying Blowfish key schedule ignores all bytes past byte 72. Allowing
+            longer strings can create a false sense of entropy (two 90-char passwords sharing the same first 72 bytes
+            would both match!) and opens a minor CPU-DoS vector. Capping at 72 characters aligns the validation contract
+            with the hashing algorithm (noting that multi-byte UTF-8 characters can hit 72 bytes even sooner, which is a
+            nice bonus edge case to mention).</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Spring Transactions</span>
+          <div class="qa-q">Q8. What happens if <code>sendRegistrationVerificationOtp()</code> fails after
+            <code>customerRepository.save()</code> runs?</div>
+          <div class="qa-a">Because <code>registerCustomer()</code> is annotated with <code>@Transactional</code>, any
+            unchecked exception (like <code>OtpRateLimitException</code> or a DB error) rolls back the entire
+            transaction &mdash; including both the <code>CUSTOMERS</code> row and the <code>CUSTOMER_ROLES</code> row.
+            The catch I would highlight proactively is that the actual email/SMS send runs inside <code>@Async</code>,
+            which executes outside the DB transaction; at production scale I&rsquo;d pair it with
+            <code>@TransactionalEventListener(AFTER_COMMIT)</code> or a <strong>Transactional Outbox</strong> so an
+            async thread never races ahead of commit or drops an OTP on JVM crash.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Code Review &bull; Tech Debt</span>
+          <div class="qa-q">Q9. If you reviewed your own <code>CustomerService</code> PR today, what two refactorings
+            would you request?</div>
+          <div class="qa-a">First, <code>registerCustomer()</code> and <code>updateProfile()</code> reuse
+            <code>DuplicateMobileException</code> for PAN and Aadhaar conflicts &mdash; semantically misleading in
+            logs/monitoring even though all map to HTTP <code>409</code>. I&rsquo;d introduce a clean
+            <code>DuplicateCustomerIdentifierException</code> (with a <code>field</code> attribute) or dedicated
+            PAN/Aadhaar exceptions. Second, I&rsquo;d verify duplicate Aadhaar hash in <code>CustomerServiceTest</code>
+            and add a <code>@WebMvcTest</code> suite covering the regexes, <code>401</code>/<code>403</code>
+            enforcement, and <code>400</code> validation maps.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Security Trade-offs</span>
+          <div class="qa-q">Q10. Isn&rsquo;t returning <code>409 "email already exists"</code> on <code>/register</code>
+            an account-enumeration leak?</div>
+          <div class="qa-a">Yes, it is a classic banking UX-vs-security trade-off. On login and forgot-password, FinCore
+            strictly prevents enumeration (dummy BCrypt hash + generic messages). On registration, returning
+            <code>409</code> gives legitimate users instant feedback instead of leaving them wondering why no OTP
+            arrived. In a high-security bank deployment, you can close that leak by always returning
+            <code>202 Accepted</code> (&ldquo;If eligible, check your email&rdquo;) and privately sending either an OTP
+            or an &ldquo;Account already exists &mdash; sign in instead&rdquo; notice to that mailbox.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">React &bull; Full-Stack</span>
+          <div class="qa-q">Q11. How do <code>ProfilePage.jsx</code> and <code>authApi.js</code> handle an expired
+            access token while saving KYC details?</div>
+          <div class="qa-a"><code>profileApi.js</code> calls <code>authorizedFetch()</code>, which attaches the
+            in-memory JWT and <code>credentials: 'include'</code>. If <code>PUT /api/customers/profile</code> returns
+            <code>401</code>, <code>authorizedFetch</code> calls <code>restoreSession()</code> (deduplicated via a
+            shared <code>refreshInFlight</code> promise so parallel calls don&rsquo;t trigger refresh-token reuse
+            detection), silently rotates the <code>HttpOnly</code> cookie via <code>POST /api/auth/refresh</code>,
+            stores the fresh JWT in memory, and retries the <code>PUT</code> <strong>exactly once</strong>. Meanwhile,
+            post-save, <code>ProfilePage.jsx</code> clears raw PAN/Aadhaar React state immediately so plaintext IDs do
+            not linger in the DOM.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Distributed Scale</span>
+          <div class="qa-q">Q12. How would Module 01 evolve to support 50M customers across multiple Kubernetes pods?
+          </div>
+          <div class="qa-a">Four targeted upgrades: (1) Replace <code>LoginRateLimitInterceptor</code>&rsquo;s in-memory
+            <code>ConcurrentHashMap</code> with <strong>Redis + Lua sliding-window</strong> rate limiting so limits hold
+            globally across all pods; (2) swap raw <code>@Async</code> dispatch for a <strong>Transactional Outbox +
+              Kafka</strong> topic consumed by an isolated Notification microservice; (3) adopt <strong>Flyway</strong>
+            for automated versioned migrations; and (4) move Aadhaar hashing to a <strong>KMS-peppered
+              HMAC-SHA-256</strong> or external UIDAI-compliant KYC Vault service behind an interface so
+            <code>CustomerService</code> remains decoupled.</div>
+        </div>
+      </section>
+
+      <nav class="page-nav">
+        <a href="index.html">&larr; Hub: All Module Guides</a>
+        <a href="module-02-auth-jwt-security.html">Next: 02. Auth, JWT, RBAC &amp; Security &rarr;</a>
+      </nav>
+    </main>
+  </div>
+</body>
+
+</html>

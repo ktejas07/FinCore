@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FinCore — Complete Module-Wise Engineering &amp; Interview Guides</title>
+  <link rel="stylesheet" href="guide.css" />
+</head>
+
+<body>
+  <div class="guide-shell">
+    <aside class="toc">
+      <a href="index.html" class="toc-brand">
+        <div class="toc-mark">F</div>
+        <div><strong>FINCORE GUIDES</strong><span>Architecture &amp; Interview Hub</span></div>
+      </a>
+      <div class="toc-label">All Modules</div>
+      <a href="module-01-customer-registration-profile.html">01. Customer, Registration &amp; KYC</a>
+      <a href="module-02-auth-jwt-security.html">02. Auth, JWT, RBAC &amp; Security</a>
+      <a href="module-03-bank-accounts-kyc-freeze.html">03. Bank Accounts &amp; Freeze Engine</a>
+      <a href="module-04-beneficiary-management.html">04. Beneficiary Management</a>
+      <a href="module-05-otp-notification-service.html">05. OTP &amp; Real-Time Notifications</a>
+      <a href="module-06-frontend-architecture-testing.html">06. React Architecture &amp; Testing</a>
+      <div class="toc-label">On This Page</div>
+      <a href="#overview">System Overview</a>
+      <a href="#modules">Module Guides</a>
+      <a href="#lifecycle">Global Request Lifecycle</a>
+      <a href="#roadmap">Microservices &amp; Scale Roadmap</a>
+    </aside>
+
+    <main class="main">
+      <header class="hero">
+        <span class="hero-kicker">FinCore Digital Banking &bull; Master Engineering Documentation</span>
+        <h1>Deep Module-Wise System Design, Flow &amp; Interview Handbook</h1>
+        <p>
+          Complete end-to-end engineering documentation covering requirement gathering, system design decisions,
+          Oracle database schemas, execution flows (React → Spring Boot → Oracle → Async Notifications),
+          security hardening, trade-offs, and senior backend/full-stack interview preparation for every module built in
+          FinCore.
+        </p>
+        <div class="hero-stats">
+          <div class="hero-stat">
+            <div class="lbl">Backend</div>
+            <div class="val">Spring Boot 4.1.1</div>
+          </div>
+          <div class="hero-stat">
+            <div class="lbl">Frontend</div>
+            <div class="val">React 19 + Vite 6</div>
+          </div>
+          <div class="hero-stat">
+            <div class="lbl">Database</div>
+            <div class="val">Oracle 23ai Free</div>
+          </div>
+          <div class="hero-stat">
+            <div class="lbl">Codebase</div>
+            <div class="val">110 Java &bull; 21 React</div>
+          </div>
+        </div>
+      </header>
+
+      <section id="overview" class="doc-section">
+        <div class="sec-header"><span class="sec-num">1</span>
+          <h2>Why This Handbook Exists &amp; How to Use It</h2>
+        </div>
+        <p>
+          Short inline code comments tell you what a single class does right next to the code. These <strong>6 deep
+            module guides</strong>
+          (each designed as a standalone 6–7 page reference you can also print to PDF via <code>Ctrl+P</code>) explain
+          the <strong>big picture</strong>:
+          why banking systems are designed this way, what requirements came first, every constraint in Oracle, how
+          security attacks are blocked,
+          what breaks at 10x–100x scale, and how to defend every decision in a product-company interview.
+        </p>
+        <div class="card-grid-3">
+          <div class="info-card purple">
+            <h4>Architecture Style</h4>
+            <p><strong>Modular Monolith</strong> — clean domain packages (<code>customer</code>, <code>auth</code>,
+              <code>account</code>, <code>beneficiary</code>, <code>otp</code>, <code>notification</code>,
+              <code>audit</code>, <code>security</code>) ready for future microservice extraction.
+            </p>
+          </div>
+          <div class="info-card blue">
+            <h4>Financial Safety</h4>
+            <p>Strict <code>BigDecimal</code> + Oracle <code>NUMBER(19,4)</code>, <code>@Version</code> optimistic
+              locking, atomic SQL lockout, soft deletes, and immutable audit logs.</p>
+          </div>
+          <div class="info-card green">
+            <h4>Verified Baseline</h4>
+            <p><strong>28/28</strong> JUnit/Mockito/SpringBootTest tests passing against live Oracle
+              (<code>FREEPDB1</code>), <strong>14</strong> JPA repositories, clean Vite production build.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="modules" class="doc-section">
+        <div class="sec-header"><span class="sec-num">2</span>
+          <h2>Standalone Module Guides</h2>
+        </div>
+        <div class="module-hub-grid">
+          <a class="module-hub-card purple" href="module-01-customer-registration-profile.html">
+            <span class="badge badge-post">Module 01</span>
+            <h3>Customer Registration, Profile &amp; PAN/Aadhaar KYC</h3>
+            <p>Onboarding lifecycle (<code>PENDING_VERIFICATION → ACTIVE</code>), SHA-256 Aadhaar hashing &amp; masking,
+              unique PAN/mobile/email constraints (<code>ENABLE NOVALIDATE</code>), and OTP-verified email/mobile
+              changes.</p>
+            <span class="hub-link">Open full 6–7 page guide &rarr;</span>
+          </a>
+          <a class="module-hub-card red" href="module-02-auth-jwt-security.html">
+            <span class="badge badge-del">Module 02</span>
+            <h3>Auth, JWT, Refresh Rotation, RBAC &amp; Rate Limiting</h3>
+            <p>Password &amp; OTP login, BCrypt(12), timing-attack dummy hash, atomic SQL account lockout, in-memory JWT
+              + <code>HttpOnly</code> rotating refresh cookie with reuse detection, <code>CorrelationIdFilter</code>,
+              and IP rate limiting.</p>
+            <span class="hub-link">Open full 6–7 page guide &rarr;</span>
+          </a>
+          <a class="module-hub-card blue" href="module-03-bank-accounts-kyc-freeze.html">
+            <span class="badge badge-get">Module 03</span>
+            <h3>Bank Accounts, Realistic Onboarding &amp; Freeze Engine</h3>
+            <p><code>ACCOUNT_TYPES</code>, <code>BRANCHES</code> + IFSC, Oracle sequence 12-digit A/C numbers, 3-step
+              OTP KYC wizard, <code>DEBIT_FREEZE</code> vs <code>TOTAL_FREEZE</code>, <code>CUSTOMER</code> vs
+              <code>COMPLIANCE</code> holds, and audit timeline.
+            </p>
+            <span class="hub-link">Open full 6–7 page guide &rarr;</span>
+          </a>
+          <a class="module-hub-card teal" href="module-04-beneficiary-management.html">
+            <span class="badge badge-patch">Module 04</span>
+            <h3>Beneficiary Management &amp; Cooling-Off Limits</h3>
+            <p>Internal vs External IFSC validation, double-entry A/C confirmation, OTP activation, 24-hour ₹50,000
+              cooling-off cap, soft delete with Oracle function-based unique index
+              <code>UK_BENEF_CUST_ACCT_ACTIVE</code>.
+            </p>
+            <span class="hub-link">Open full 6–7 page guide &rarr;</span>
+          </a>
+          <a class="module-hub-card amber" href="module-05-otp-notification-service.html">
+            <span class="badge badge-put">Module 05</span>
+            <h3>OTP Engine &amp; Real-Time Email/SMS Notification Service</h3>
+            <p>Purpose-based BCrypt OTPs, 30s cooldown + 5/hr DB rate limit + 3-attempt cap, Strategy pattern providers
+              (Gmail SMTP, Twilio HTTP, Sandbox fallback), <code>@Async</code> thread pool, HTML templates &amp;
+              preferences.</p>
+            <span class="hub-link">Open full 6–7 page guide &rarr;</span>
+          </a>
+          <a class="module-hub-card green" href="module-06-frontend-architecture-testing.html">
+            <span class="badge badge-post">Module 06</span>
+            <h3>React Architecture, Error Handling &amp; Testing Strategy</h3>
+            <p>Vite `/api` proxy, XSS-safer in-memory token store, silent session bootstrap, <code>401</code>
+              auto-refresh retry, <code>AppShell</code> design system, <code>GlobalExceptionHandler</code>, and all 9
+              JUnit/Mockito/Oracle test suites.</p>
+            <span class="hub-link">Open full 6–7 page guide &rarr;</span>
+          </a>
+        </div>
+      </section>
+
+      <section id="lifecycle" class="doc-section">
+        <div class="sec-header"><span class="sec-num">3</span>
+          <h2>End-to-End Request Lifecycle Across FinCore</h2>
+        </div>
+        <div class="flow-diagram">
+          <div class="flow-row">
+            <div class="flow-box ui"><strong>React UI</strong><span>Page / Component</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box ui"><strong>API Client</strong><span>authorizedFetch + Cookie</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box api"><strong>Vite Proxy</strong><span>/api &rarr; :8080</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box sec"><strong>CorrelationIdFilter</strong><span>MDC X-Correlation-ID</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box sec"><strong>SecurityFilterChain</strong><span>CORS, Headers, JWT</span></div>
+          </div>
+          <div class="flow-row" style="margin-top:0.8rem;">
+            <div class="flow-box sec"><strong>RateLimitInterceptor</strong><span>429 + Retry-After</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box api"><strong>@RestController</strong><span>@Valid + @PreAuthorize</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box svc"><strong>@Service</strong><span>@Transactional Rules</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box db"><strong>JPA / Oracle 23ai</strong><span>Constraints + @Version</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box svc"><strong>@Async Executor</strong><span>SMTP / Twilio / Sandbox</span></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="roadmap" class="doc-section">
+        <div class="sec-header"><span class="sec-num">4</span>
+          <h2>Next Evolution Toward Production Microservices</h2>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>Current (Modular Monolith)</th>
+              <th>Production Scale Upgrade</th>
+              <th>Why It Matters</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>ConcurrentHashMap</code> rate limiter</td>
+              <td>Redis + Lua sliding window</td>
+              <td>Shared limit state across N pods &amp; survives restarts</td>
+            </tr>
+            <tr>
+              <td>In-process <code>@Async</code> notifications</td>
+              <td>Transactional Outbox + Apache Kafka</td>
+              <td>Zero lost OTPs/alerts on JVM crash + retry &amp; DLQ</td>
+            </tr>
+            <tr>
+              <td>HS256 symmetric JWT</td>
+              <td>RS256/ES256 asymmetric JWT</td>
+              <td>Microservices verify tokens with public key only</td>
+            </tr>
+            <tr>
+              <td>Manual SQL scripts in <code>src/main/resources/db/</code></td>
+              <td>Flyway / Liquibase migrations</td>
+              <td>Automated, checksum-verified schema evolution</td>
+            </tr>
+            <tr>
+              <td>Console text logs</td>
+              <td>JSON structured logs + Actuator + Prometheus/Grafana</td>
+              <td>ELK/CloudWatch searchability, SLOs, and alerting</td>
+            </tr>
+            <tr>
+              <td>Upcoming banking core</td>
+              <td>Modules 5–6: Idempotency Keys &amp; Double-Entry Ledger</td>
+              <td>Exact-once transfers &amp; immutable financial truth</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+    </main>
+  </div>
+</body>
+
+</html>
