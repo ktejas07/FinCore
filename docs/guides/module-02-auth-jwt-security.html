@@ -1,0 +1,813 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Module 02: Auth, JWT, Refresh Rotation, RBAC &amp; Security — FinCore Engineering Guide</title>
+  <link rel="stylesheet" href="guide.css" />
+</head>
+<body>
+  <div class="guide-shell">
+    <aside class="toc">
+      <a href="index.html" class="toc-brand">
+        <div class="toc-mark">F</div>
+        <div><strong>FINCORE GUIDES</strong><span>Module 02 &bull; Security &amp; Auth</span></div>
+      </a>
+      <a href="index.html" class="toc-home">&larr; All Modules Hub</a>
+      <div class="toc-label">All Modules</div>
+      <a href="module-01-customer-registration-profile.html">01. Customer, Registration &amp; KYC</a>
+      <a href="module-02-auth-jwt-security.html">02. Auth, JWT, RBAC &amp; Security</a>
+      <a href="module-03-bank-accounts-kyc-freeze.html">03. Bank Accounts &amp; Freeze Engine</a>
+      <a href="module-04-beneficiary-management.html">04. Beneficiary Management</a>
+      <a href="module-05-otp-notification-service.html">05. OTP &amp; Real-Time Notifications</a>
+      <a href="module-06-frontend-architecture-testing.html">06. React Architecture &amp; Testing</a>
+      <div class="toc-label">On This Page</div>
+      <a href="#sec-1">1. Executive Overview &amp; Banking Context</a>
+      <a href="#sec-2">2. Requirement Gathering</a>
+      <a href="#sec-3">3. HLD &amp; LLD Architecture</a>
+      <a href="#sec-4">4. Complete Execution Flows</a>
+      <a href="#sec-5">5. Oracle Database Design &amp; SQL</a>
+      <a href="#sec-6">6. REST API, Cookie &amp; JWT Reference</a>
+      <a href="#sec-7">7. Deep Code &amp; Concept Breakdown</a>
+      <a href="#sec-8">8. Security Threats &amp; Scale Gaps</a>
+      <a href="#sec-9">9. Testing Strategy &amp; Checklist</a>
+      <a href="#sec-10">10. 12 Senior Interview Q&amp;As</a>
+    </aside>
+
+    <main class="main">
+      <header class="hero">
+        <span class="hero-kicker">Module 02 &bull; FinCore Digital Banking &bull; Security Engineering Handbook</span>
+        <h1>Authentication, JWT, Refresh Rotation, RBAC &amp; Defense-in-Depth</h1>
+        <p>
+          End-to-end production-style architecture guide for FinCore's identity and session boundary:
+          email/password &amp; OTP login, BCrypt(12) hashing, startup dummy-hash timing defense,
+          isolated <code>REQUIRES_NEW</code> atomic lockouts, short-lived HS256 JWTs in memory,
+          <code>HttpOnly</code> rotating refresh cookies with family reuse detection, RBAC mapping,
+          fixed-window IP throttling, and <code>X-Correlation-ID</code> tracing across Spring Boot &amp; Oracle 23ai.
+        </p>
+        <div class="hero-stats">
+          <div class="hero-stat"><div class="lbl">Access Token</div><div class="val">15 min HS256 JWT</div></div>
+          <div class="hero-stat"><div class="lbl">Refresh Token</div><div class="val">7d HttpOnly Cookie</div></div>
+          <div class="hero-stat"><div class="lbl">Lockout Policy</div><div class="val">5 Fails &rarr; 15 min</div></div>
+          <div class="hero-stat"><div class="lbl">Rate Limit</div><div class="val">10 / 6 req per min</div></div>
+        </div>
+      </header>
+
+      <!-- SECTION 1 -->
+      <section id="sec-1" class="doc-section">
+        <div class="sec-header"><span class="sec-num">1</span><h2>Executive Overview &amp; Real-World Banking Context</h2></div>
+        <p>
+          In digital retail banking platforms such as <strong>SBI YONO</strong>, <strong>HDFC NetBanking</strong>, or <strong>Monzo</strong>,
+          authentication is not a single <code>if (password.equals(...))</code> check. It is a layered trust boundary that must
+          survive credential stuffing, stolen browser tokens, replayed cookies, parallel brute-force scripts, database read-leaks,
+          and user-enumeration probes — while keeping legitimate mobile/web sessions smooth across page reloads and API bursts.
+        </p>
+        <p>
+          FinCore intentionally implements a <strong>hybrid dual-token architecture</strong> rather than pure stateful server sessions
+          <em>or</em> pure long-lived stateless JWTs:
+        </p>
+
+        <div class="card-grid-3">
+          <div class="info-card purple">
+            <h4>Pure Stateful Sessions</h4>
+            <p>Opaque session ID cookie backed by Redis/DB. Instant revocation and tiny cookies, but every API call performs a session store lookup and requires sticky/shared session infra plus full CSRF tokens for all mutations.</p>
+          </div>
+          <div class="info-card amber">
+            <h4>Pure Long-Lived JWTs</h4>
+            <p>Zero DB lookups on reads, horizontally effortless — <strong>but dangerous for banking</strong>: if stored in <code>localStorage</code>, XSS steals it; if compromised, you cannot revoke a 7-day JWT without maintaining a server-side denylist.</p>
+          </div>
+          <div class="info-card green">
+            <h4>FinCore Hybrid Model</h4>
+            <p><strong>Short-lived 15-min JWT</strong> kept strictly in JS memory (zero XSS persistence) paired with a <strong>7-day opaque SHA-256-hashed refresh token</strong> in an <code>HttpOnly; SameSite=Strict; Path=/api/auth</code> cookie enabling instant revocation &amp; theft detection.</p>
+          </div>
+        </div>
+
+        <div class="callout tip">
+          <strong>YONO-Style Session Security Parallel:</strong> Just like YONO binds login flows to rate-limited OTPs, warns on every
+          successful sign-in, blocks access after repeated wrong MPIN/passwords, and kills all active sessions after a password change,
+          FinCore pairs every login with <code>LoginAuditService</code> forensics, <code>otpService.recordSecurityAlert(...)</code>,
+          atomic 5-attempt lockout for 15 minutes, and global session revocation via <code>refreshTokenService.revokeAllForCustomer(...)</code>.
+        </div>
+
+        <h3>Codebase Inventory &amp; Unused Legacy Classes (Accurate Audit)</h3>
+        <p>
+          All Module 2 production code lives under <code>com.fincore.auth</code>, <code>com.fincore.audit</code>,
+          <code>com.fincore.security</code>, and <code>com.fincore.config</code>. Two files exist in <code>src/main/java/com/fincore/auth/</code>
+          that are <strong>intentionally unused today</strong> — know them so you never misattribute them in an architecture review:
+        </p>
+        <table>
+          <thead><tr><th>File</th><th>Status</th><th>Actual Role in Repository</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><code>LoginResponse.java</code></td>
+              <td><span class="badge badge-put">Unused DTO</span></td>
+              <td>Legacy pre-JWT login record (<code>customerId, fullName, email, accountStatus, message</code>) with zero references across Java, tests, or React. Superseded by <code>TokenLoginResponse</code>.</td>
+            </tr>
+            <tr>
+              <td><code>Role.java</code></td>
+              <td><span class="badge badge-put">Unused Entity</span></td>
+              <td>JPA entity mapped to the <code>ROLES</code> lookup table. No repository/service references it in Java today, though the SQL table itself is seeded in <code>module2_auth_hardening.sql</code> and enforces FK <code>FK_CR_ROLE</code> from <code>CUSTOMER_ROLES</code>.</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- SECTION 2 -->
+      <section id="sec-2" class="doc-section">
+        <div class="sec-header"><span class="sec-num">2</span><h2>Requirement Gathering (Functional, NFR &amp; OWASP)</h2></div>
+        <div class="card-grid">
+          <div class="info-card blue">
+            <h4>Functional Requirements</h4>
+            <ul>
+              <li><strong>Password Login:</strong> Authenticate verified, <code>ACTIVE</code> customers via normalized email + BCrypt password.</li>
+              <li><strong>Passwordless OTP Login:</strong> Allow sign-in via email or 10-digit mobile + 6-digit OTP (<code>PURPOSE_LOGIN_OTP</code>).</li>
+              <li><strong>Silent Refresh &amp; Rotation:</strong> Exchange cookie for a new 15-min JWT + rotated refresh token without forcing re-login.</li>
+              <li><strong>Logout &amp; Logout-All:</strong> Single-device cookie revocation (<code>/logout</code>) and all-device revocation (<code>/logout-all</code>).</li>
+              <li><strong>Email Verification &amp; Resend:</strong> Activate <code>PENDING_VERIFICATION</code> customers via <code>PURPOSE_REGISTER_EMAIL</code> OTP.</li>
+              <li><strong>Forgot / Reset Password:</strong> Two-step OTP recovery that resets password, clears lockout, and kills all sessions.</li>
+              <li><strong>Change Password:</strong> Authenticated update requiring current password, enforcing complexity, and invalidating all refresh tokens.</li>
+              <li><strong>Identity Introspection:</strong> Stateless <code>GET /api/auth/me</code> reading claims directly from the verified JWT.</li>
+            </ul>
+          </div>
+          <div class="info-card teal">
+            <h4>Non-Functional Requirements</h4>
+            <ul>
+              <li><strong>Stateless API Latency:</strong> Protected endpoints validate HS256 JWTs in CPU memory (no DB lookup on <code>/api/auth/me</code>).</li>
+              <li><strong>Concurrency Safety:</strong> Parallel failed logins must never lose counter increments (single-statement atomic SQL).</li>
+              <li><strong>Zero Race on Refresh:</strong> React <code>refreshInFlight</code> deduplicates concurrent 401/bootstrap refreshes so normal UI bursts never trip reuse detection.</li>
+              <li><strong>Audit Durability:</strong> Every <code>SUCCESS</code>, <code>FAILURE</code>, and <code>BLOCKED</code> attempt commits even if the caller throws an exception.</li>
+              <li><strong>Traceability:</strong> Every HTTP request carries an <code>X-Correlation-ID</code> echoed to the client, logs, and <code>LOGIN_AUDIT_LOGS</code>.</li>
+              <li><strong>Zero Secret Leakage:</strong> Secrets loaded from <code>${FINCORE_JWT_SECRET}</code>; raw refresh tokens never persisted in Oracle.</li>
+            </ul>
+          </div>
+        </div>
+
+        <h3>Security &amp; OWASP ASVS / Top 10 Mapping</h3>
+        <table>
+          <thead><tr><th>OWASP Risk</th><th>FinCore Requirement</th><th>Implemented Control</th></tr></thead>
+          <tbody>
+            <tr><td><strong>A01: Broken Access Control</strong></td><td>Enforce least-privilege RBAC &amp; valid identity claims</td><td><code>@EnableMethodSecurity</code>, <code>@PreAuthorize("hasRole('CUSTOMER')")</code>, <code>JwtAuthenticationConfig</code> (<code>roles</code> &rarr; <code>ROLE_*</code>), custom <code>JwtConfig</code> claim validator.</td></tr>
+            <tr><td><strong>A02: Cryptographic Failures</strong></td><td>Strong password hashing, random opaque tokens, secure transport</td><td><code>BCryptPasswordEncoder(12)</code>, 256-bit <code>SecureRandom</code> refresh tokens stored as SHA-256 hex, HS256 key &ge; 32 bytes check, HSTS (1 yr, <code>includeSubDomains</code>).</td></tr>
+            <tr><td><strong>A04: Insecure Design</strong></td><td>Block brute force, OTP flooding, and stolen-cookie replay</td><td>Atomic 5-fail/15-min lockout, <code>LoginRateLimitInterceptor</code> (10/6 req/min/IP), refresh token family rotation &amp; reuse revocation.</td></tr>
+            <tr><td><strong>A05: Security Misconfiguration</strong></td><td>Hardened HTTP headers, explicit CORS, safe prod flags</td><td><code>X-Frame-Options: DENY</code>, <code>X-Content-Type-Options: nosniff</code>, <code>Referrer-Policy: no-referrer</code>, explicit origin list, <code>fincore.cookie.secure</code> &amp; <code>sandbox.inbox-enabled</code> toggles.</td></tr>
+            <tr><td><strong>A07: Identification &amp; Auth Failures</strong></td><td>Prevent user enumeration, timing attacks, and session survival</td><td>Generic <code>InvalidCredentialsException</code> ("Invalid email or password"), dummy BCrypt hash check, generic <code>OtpDispatchResponse</code> copy, revoke-all on password reset/change.</td></tr>
+            <tr><td><strong>A09: Logging &amp; Monitoring</strong></td><td>Forensic audit trail without logging secrets/PII</td><td><code>LOGIN_AUDIT_LOGS</code> with IP, UA, outcome, reason, <code>correlationId</code>; emails masked via <code>OtpService.maskEmail(...)</code> in logs.</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- SECTION 3 -->
+      <section id="sec-3" class="doc-section">
+        <div class="sec-header"><span class="sec-num">3</span><h2>High-Level &amp; Low-Level System Design Architecture</h2></div>
+        <p>
+          Every auth request traverses an ordered pipeline designed so cheap protections (trace tagging, CORS/headers, JWT verification,
+          in-memory rate limiting) run <em>before</em> expensive CPU/DB work (BCrypt cost-12 hashing and Oracle queries).
+        </p>
+
+        <div class="flow-diagram">
+          <div class="flow-row">
+            <div class="flow-box ui"><strong>React Client</strong><span>authApi.js + Cookie</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box sec"><strong>CorrelationIdFilter</strong><span>HIGHEST_PRECEDENCE / MDC</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box sec"><strong>SecurityFilterChain</strong><span>CORS, Headers, JWT</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box sec"><strong>LoginRateLimitInterceptor</strong><span>429 + Retry-After</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box api"><strong>AuthController</strong><span>@Valid + Cookie R/W</span></div>
+          </div>
+          <div class="flow-row" style="margin-top:0.85rem;">
+            <div class="flow-box svc"><strong>AuthService</strong><span>Dummy Hash &amp; Rules</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box svc"><strong>RefreshTokenService</strong><span>SHA-256 Family Rot.</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box svc"><strong>JwtService</strong><span>Nimbus HS256 Mint</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box svc"><strong>LoginAttempt &amp; Audit</strong><span>REQUIRES_NEW TX</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box db"><strong>Oracle 23ai</strong><span>FREEPDB1 Schema</span></div>
+          </div>
+        </div>
+
+        <h3>Component Responsibilities (Low-Level Design)</h3>
+        <table>
+          <thead><tr><th>Layer / Class</th><th>Package</th><th>Core Responsibility &amp; Collaborators</th></tr></thead>
+          <tbody>
+            <tr><td><code>CorrelationIdFilter</code></td><td><code>security</code></td><td>Extends <code>OncePerRequestFilter</code> at <code>Ordered.HIGHEST_PRECEDENCE</code>. Reuses valid <code>X-Correlation-ID</code> (&le; 64 chars) or generates UUID, binds to SLF4J <code>MDC</code>, echoes header, cleans up in <code>finally</code>.</td></tr>
+            <tr><td><code>SecurityConfig</code></td><td><code>config</code></td><td><code>BCryptPasswordEncoder(12)</code>, CORS (<code>allowCredentials=true</code>, exposes <code>X-Correlation-ID</code>), stateless sessions, security headers, <code>permitAll()</code> allowlist vs <code>authenticated()</code>, OAuth2 Resource Server JWT hookup.</td></tr>
+            <tr><td><code>JwtAuthenticationConfig</code></td><td><code>config</code></td><td>Switches Spring's default <code>scope</code> / <code>SCOPE_</code> converter to FinCore's <code>roles</code> claim with <code>ROLE_</code> prefix so <code>hasRole('CUSTOMER')</code> works.</td></tr>
+            <tr><td><code>LoginRateLimitInterceptor</code></td><td><code>security</code></td><td>Registered in <code>WebConfig</code> for <code>/api/auth/login</code>, <code>/login/otp/**</code>, <code>/refresh</code>, <code>/verify-registration</code>, <code>/resend-verification</code>, <code>/forgot-password</code>, <code>/reset-password</code>, <code>/api/customers/register</code>, profile contact changes, and <code>/api/otp/**</code>.</td></tr>
+            <tr><td><code>AuthController</code> &amp; <code>CurrentUserController</code></td><td><code>auth</code></td><td>Validates DTOs, extracts <code>getRemoteAddr()</code> &amp; <code>User-Agent</code>, sets/clears <code>fincore_refresh</code> cookie via <code>ResponseCookie</code>, returns <code>TokenLoginResponse</code> / <code>OtpDispatchResponse</code> / <code>MessageResponse</code> / <code>CurrentUserResponse</code>.</td></tr>
+            <tr><td><code>AuthService</code></td><td><code>auth</code></td><td>Orchestrates password/OTP login, timing-defense dummy hash, status &amp; lockout checks, email verification, password reset/change, security alerts, and audit emission with MDC <code>correlationId</code>.</td></tr>
+            <tr><td><code>JwtConfig</code> &amp; <code>JwtService</code></td><td><code>auth</code></td><td>Decodes Base64 secret (&ge; 32 bytes), builds Nimbus encoder/decoder with <code>DelegatingOAuth2TokenValidator</code>, mints 15-min HS256 JWTs with roles from <code>CUSTOMER_ROLES</code>.</td></tr>
+            <tr><td><code>RefreshTokenService</code></td><td><code>auth</code></td><td>Generates 32-byte <code>SecureRandom</code> opaque tokens, persists SHA-256 hex digest, tracks <code>familyId</code> lineage, detects reuse, revokes families or all customer tokens.</td></tr>
+            <tr><td><code>LoginAttemptService</code></td><td><code>auth</code></td><td>Isolated <code>Propagation.REQUIRES_NEW</code> wrapper over <code>CustomerRepository</code>'s atomic native SQL lockout/reset/unlock queries (<code>LOCK_MINUTES = 15</code>).</td></tr>
+            <tr><td><code>LoginAuditService</code></td><td><code>audit</code></td><td>Validates non-blank email &amp; outcome enum (<code>SUCCESS</code>, <code>FAILURE</code>, <code>BLOCKED</code>), writes immutable-style row to <code>LOGIN_AUDIT_LOGS</code> in <code>REQUIRES_NEW</code>.</td></tr>
+            <tr><td><code>GlobalExceptionHandler</code></td><td><code>common</code></td><td>Maps <code>InvalidCredentialsException</code> &rarr; 401 ("Invalid email or password"), <code>InvalidTokenException</code> &rarr; 401, <code>OtpException</code> &rarr; 400, <code>OtpRateLimitException</code> &rarr; 429 + <code>Retry-After</code>, validation &rarr; 400.</td></tr>
+          </tbody>
+        </table>
+
+        <div class="callout warn">
+          <strong>Why Both <code>WebConfig</code> AND <code>SecurityConfig</code>?</strong> Spring Security's <code>SecurityFilterChain</code> runs
+          <em>inside</em> the Servlet filter layer before <code>DispatcherServlet</code>. <code>LoginRateLimitInterceptor</code> is a Spring MVC
+          <code>HandlerInterceptor</code>, so it runs <em>after</em> JWT authentication checks but <em>before</em> the controller body executes.
+          Consequence: if it rejects with <code>429</code>, it bypasses <code>@RestControllerAdvice</code> and writes JSON directly to
+          <code>HttpServletResponse</code> matching <code>ApiErrorResponse</code>.
+        </div>
+      </section>
+
+      <!-- SECTION 4 -->
+      <section id="sec-4" class="doc-section">
+        <div class="sec-header"><span class="sec-num">4</span><h2>Complete Execution Flows (Previous &rarr; Current &rarr; Next)</h2></div>
+        <p>Every authentication flow follows a strict <strong>Previous &rarr; Current &rarr; Next</strong> contract from React UI through Spring Boot to Oracle and back.</p>
+
+        <div class="card-grid">
+          <div class="info-card purple">
+            <h4>A. Password Login (<code>POST /api/auth/login</code>)</h4>
+            <p><strong>Previous:</strong> <code>LoginPage.jsx</code> submits controlled form &rarr; <code>authApi.loginCustomer()</code> &rarr; Vite proxy &rarr; <code>CorrelationIdFilter</code> &rarr; <code>SecurityFilterChain</code> (<code>permitAll</code>) &rarr; <code>LoginRateLimitInterceptor</code> (10 req/min/IP).</p>
+            <p><strong>Current:</strong> <code>AuthController.login()</code> validates <code>LoginRequest</code>, extracts IP/UA, calls <code>AuthService.authenticate()</code>. Service lowercases email, queries <code>findByEmailIgnoreCase</code>:
+              (1) if null &rarr; runs dummy BCrypt check, audits <code>FAILURE/INVALID_CREDENTIALS</code>, throws 401;
+              (2) if <code>PENDING_VERIFICATION</code> or <code>!emailVerified</code> &rarr; audits <code>BLOCKED/EMAIL_NOT_VERIFIED</code>, throws 401;
+              (3) if not <code>ACTIVE</code> &rarr; audits <code>BLOCKED/ACCOUNT_NOT_ACTIVE</code>, throws 401;
+              (4) if <code>lockedUntil</code> is future &rarr; audits <code>BLOCKED/ACCOUNT_LOCKED</code>, throws 401 (if expired, calls <code>clearExpiredLock</code>);
+              (5) if BCrypt mismatch &rarr; <code>recordFailure</code> (<code>REQUIRES_NEW</code>), audits <code>FAILURE</code>, throws 401;
+              (6) on match &rarr; <code>resetAttempts</code>, audits <code>SUCCESS</code>, records login alert.</p>
+            <p><strong>Next:</strong> <code>JwtService</code> mints 15-min HS256 JWT; <code>RefreshTokenService.issueToken()</code> starts a new UUID <code>familyId</code>; controller writes <code>Set-Cookie: fincore_refresh=...</code> and returns <code>TokenLoginResponse</code>. React calls <code>saveSession()</code> (memory only) &amp; navigates to <code>/dashboard</code>.</p>
+          </div>
+
+          <div class="info-card blue">
+            <h4>B. OTP Login (<code>/login/otp/send</code> &amp; <code>/verify</code>)</h4>
+            <p><strong>Previous:</strong> User toggles OTP tab on <code>LoginPage.jsx</code>; <code>sendLoginOtp()</code> hits strict <strong>6 req/min/IP</strong> limit.</p>
+            <p><strong>Current (Send):</strong> <code>AuthService.sendLoginOtp()</code> uses <code>findByEmailOrMobile()</code> (contains <code>@</code> &rarr; case-insensitive email, else mobile). Only dispatches <code>otpService.sendLoginOtp(id)</code> if account is <code>ACTIVE</code> and verified. Always returns identical generic message (<code>otpId</code> is <code>null</code> for ineligible/missing accounts).</p>
+            <p><strong>Current (Verify):</strong> <code>AuthService.authenticateWithOtp()</code> re-checks customer existence, <code>ACTIVE</code> + verified status, and lockout window. Calls <code>otpService.verifyAndConsumeOtp(..., PURPOSE_LOGIN_OTP, otpId, otpCode)</code> so the code is single-use, resets failed attempts, audits <code>SUCCESS</code> with reason <code>OTP_LOGIN</code>, and records an OTP login alert.</p>
+            <p><strong>Next:</strong> Issues the <em>exact same</em> JWT + <code>HttpOnly</code> refresh cookie session as password login, returning <code>TokenLoginResponse</code> ("OTP login successful").</p>
+          </div>
+
+          <div class="info-card green">
+            <h4>C. Silent Refresh + Rotation + Reuse Detection</h4>
+            <p><strong>Previous:</strong> Triggered either on app boot (<code>App.jsx</code> &rarr; <code>restoreSession()</code>) or when any protected API call receives HTTP <code>401</code> inside <code>authorizedFetch()</code> (with <code>retried = false</code>). Module-level <code>refreshInFlight</code> coalesces parallel callers onto one HTTP request.</p>
+            <p><strong>Current:</strong> Browser auto-attaches <code>fincore_refresh</code> cookie (scoped to <code>/api/auth</code>). <code>RefreshTokenService.rotateToken()</code> hashes it with SHA-256 and looks up <code>REFRESH_TOKENS</code>:
+              if missing/unknown &rarr; 401;
+              <strong>if <code>revokedAt != null</code> (reuse!)</strong> &rarr; executes <code>revokeFamily(familyId, now)</code>, logs warning, throws <code>InvalidTokenException</code> (commits thanks to <code>noRollbackFor</code>);
+              if expired &rarr; sets <code>revokedAt</code> and throws 401 (commits);
+              if valid &rarr; creates child token in <em>same</em> <code>familyId</code>, sets old row's <code>revokedAt</code> &amp; <code>replacedByHash</code>.</p>
+            <p><strong>Next:</strong> <code>AuthService.getActiveCustomer()</code> verifies user wasn't blocked/closed since login, mints a fresh JWT, sets the new cookie, returns <code>TokenLoginResponse</code>. <code>authorizedFetch()</code> retries the original request once with the new Bearer token.</p>
+          </div>
+
+          <div class="info-card teal">
+            <h4>D. Logout &amp; Logout-All (<code>/logout</code> &amp; <code>/logout-all</code>)</h4>
+            <p><strong>Previous:</strong> Triggered by <code>AppShell</code> (single device) or <code>SecurityPage.jsx</code> ("Sign out from all devices").</p>
+            <p><strong>Current (Single):</strong> <code>POST /api/auth/logout</code> is <code>permitAll</code> so users whose 15-min JWT already expired can still revoke their cookie! Calls <code>refreshTokenService.revokeToken(cookie)</code> (safe no-op if missing/unknown/already revoked), then calls <code>clearRefreshCookie()</code> (<code>maxAge=0</code>).</p>
+            <p><strong>Current (All Devices):</strong> <code>POST /api/auth/logout-all</code> requires <code>@PreAuthorize("hasRole('CUSTOMER')")</code>. Extracts <code>Long.valueOf(jwt.getSubject())</code> and executes bulk JPQL <code>revokeAllForCustomer(customerId, now)</code> invalidating every laptop/phone token chain at once, plus <code>clearRefreshCookie()</code>.</p>
+            <p><strong>Next:</strong> In <code>authApi.js</code>, both run <code>clearSession()</code> inside a <code>finally</code> block so in-memory JWT state is wiped even if the network call fails, then redirect to <code>/login</code>.</p>
+          </div>
+
+          <div class="info-card amber">
+            <h4>E. Forgot / Reset Password</h4>
+            <p><strong>Previous:</strong> Two-step UI in <code>ForgotPasswordPage.jsx</code> calling <code>/api/auth/forgot-password</code> (strict 6 req/min/IP) then <code>/api/auth/reset-password</code>.</p>
+            <p><strong>Current (Initiate):</strong> Sends <code>PURPOSE_PASSWORD_RESET</code> OTP only if account exists and is <code>ACTIVE</code>; returns generic copy either way.</p>
+            <p><strong>Current (Reset):</strong> Validates <code>ResetPasswordRequest</code> (12–72 chars, upper/lower/digit/special), consumes OTP, saves new BCrypt(12) hash, updates <code>passwordChangedAt</code>, resets <code>failedLoginAttempts = 0</code> and <code>lockedUntil = null</code>, calls <code>refreshTokenService.revokeAllForCustomer(customerId)</code>, and records a security alert.</p>
+            <p><strong>Next:</strong> Returns <code>MessageResponse</code>; React shows confirmation and redirects to <code>/login</code> after ~1.5s.</p>
+          </div>
+
+          <div class="info-card red">
+            <h4>F. Change Password (Authenticated)</h4>
+            <p><strong>Previous:</strong> Authenticated user submits current + new + confirm password on <code>SecurityPage.jsx</code> (protected route <code>/security</code>).</p>
+            <p><strong>Current:</strong> Guarded by <code>@PreAuthorize("hasRole('CUSTOMER')")</code>. Validates <code>ChangePasswordRequest</code> (12–72 char complexity). Calls <code>authService.changePassword(jwt.sub, current, new)</code>: verifies customer is still <code>ACTIVE</code>, confirms <code>passwordEncoder.matches(current, hash)</code> (else throws <code>InvalidCredentialsException</code> &rarr; 401), encodes new password, updates <code>passwordChangedAt</code>, revokes <strong>all</strong> refresh tokens across all devices, and sends a security alert.</p>
+            <p><strong>Next:</strong> Controller clears the refresh cookie; <code>authApi.changePassword()</code> calls <code>clearSession()</code>; React navigates to <code>/login</code> forcing fresh sign-in everywhere.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 5 -->
+      <section id="sec-5" class="doc-section">
+        <div class="sec-header"><span class="sec-num">5</span><h2>Oracle Database Design &amp; SQL Deep Dive</h2></div>
+        <p>
+          Schema hardening for Module 2 lives in <code>src/main/resources/db/module2_auth_hardening.sql</code> targeting Oracle 23ai Free
+          (<code>FINCORE_APP</code> on <code>FREEPDB1</code>). Hibernate runs with <code>spring.jpa.hibernate.ddl-auto=validate</code> and
+          <code>open-in-view=false</code>, so entity mappings strictly match the Oracle DDL without hidden lazy-loading queries.
+        </p>
+
+        <h3>Tables &amp; Key Columns</h3>
+        <table>
+          <thead><tr><th>Table</th><th>Key Columns &amp; Types</th><th>Constraints &amp; Indexes</th><th>Purpose</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><code>CUSTOMERS</code><br><small>(hardened in Module 2)</small></td>
+              <td><code>ACCOUNT_STATUS</code>, <code>EMAIL_VERIFIED NUMBER(1)</code>, <code>PASSWORD_CHANGED_AT TIMESTAMP</code>, <code>UPDATED_AT TIMESTAMP</code>, <code>FAILED_LOGIN_ATTEMPTS</code>, <code>LOCKED_UNTIL TIMESTAMP</code></td>
+              <td><code>CHK_CUSTOMER_STATUS</code> allows <code>PENDING_VERIFICATION, ACTIVE, BLOCKED, CLOSED</code>; <code>CHK_CUSTOMERS_EMAIL_VER IN (0,1)</code>; <code>IDX_CUSTOMERS_MOBILE</code> + <code>UK_CUSTOMERS_MOBILE ENABLE NOVALIDATE</code>.</td>
+              <td>Stores credential hash, verification flag, lifecycle state, and atomic lockout counters without failing on legacy dev rows.</td>
+            </tr>
+            <tr>
+              <td><code>ROLES</code></td>
+              <td><code>ROLE_NAME VARCHAR2(30) PK</code>, <code>DESCRIPTION VARCHAR2(150)</code></td>
+              <td>Seeded with <code>'CUSTOMER'</code> and <code>'ADMIN'</code>.</td>
+              <td>RBAC reference catalog enforced by FK (Java entity <code>Role.java</code> is unused).</td>
+            </tr>
+            <tr>
+              <td><code>CUSTOMER_ROLES</code></td>
+              <td><code>CUSTOMER_ID NUMBER(19)</code>, <code>ROLE_NAME VARCHAR2(30)</code>, <code>ASSIGNED_AT TIMESTAMP</code></td>
+              <td>Composite PK <code>PK_CUSTOMER_ROLES(CUSTOMER_ID, ROLE_NAME)</code>, FKs <code>FK_CR_CUSTOMER</code> &amp; <code>FK_CR_ROLE</code>, index <code>IDX_CR_ROLE_NAME</code>.</td>
+              <td>Prevents duplicate role assignments at the DB level; mapped with <code>@IdClass(CustomerRoleId.class)</code>.</td>
+            </tr>
+            <tr>
+              <td><code>REFRESH_TOKENS</code></td>
+              <td><code>TOKEN_ID IDENTITY PK</code>, <code>CUSTOMER_ID</code>, <code>TOKEN_HASH VARCHAR2(64)</code>, <code>FAMILY_ID VARCHAR2(36)</code>, <code>EXPIRES_AT</code>, <code>REVOKED_AT</code>, <code>REPLACED_BY_HASH VARCHAR2(64)</code>, <code>IP_ADDRESS VARCHAR2(45)</code>, <code>USER_AGENT VARCHAR2(255)</code>, <code>CREATED_AT</code></td>
+              <td><code>UK_REFRESH_TOKEN_HASH</code>, <code>FK_REFRESH_CUSTOMER</code>, <code>IDX_REFRESH_CUST_ACTIVE(CUSTOMER_ID, REVOKED_AT)</code>, <code>IDX_REFRESH_FAMILY(FAMILY_ID)</code>.</td>
+              <td>Opaque refresh session ledger storing SHA-256 hex digest only (IPv6-safe 45-char IP).</td>
+            </tr>
+            <tr>
+              <td><code>LOGIN_AUDIT_LOGS</code><br><small>(pre-existing table; mapped in <code>LoginAuditLog.java</code>)</small></td>
+              <td><code>AUDIT_ID IDENTITY PK</code>, <code>CUSTOMER_ID</code> (nullable), <code>ATTEMPTED_EMAIL VARCHAR2(150)</code>, <code>EVENT_TYPE VARCHAR2(30)</code>, <code>OUTCOME VARCHAR2(20)</code>, <code>FAILURE_REASON VARCHAR2(50)</code>, <code>IP_ADDRESS VARCHAR2(45)</code>, <code>USER_AGENT VARCHAR2(500)</code>, <code>CORRELATION_ID VARCHAR2(100)</code>, <code>CREATED_AT</code></td>
+              <td>Append-only style; <code>CUSTOMER_ID</code> nullable so unknown-email attacks are still recorded.</td>
+              <td>Forensic audit trail linking HTTP <code>X-Correlation-ID</code> to every <code>SUCCESS</code>, <code>FAILURE</code>, and <code>BLOCKED</code> login.</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h3>Why <code>ENABLE NOVALIDATE</code> on <code>UK_CUSTOMERS_MOBILE</code>?</h3>
+        <p>
+          In real brownfield banks, legacy dev/test rows sometimes share a dummy mobile number. Creating a non-unique index
+          <code>IDX_CUSTOMERS_MOBILE</code> first and adding <code>UNIQUE (MOBILE_NUMBER) USING INDEX IDX_CUSTOMERS_MOBILE ENABLE NOVALIDATE</code>
+          guarantees <strong>every future INSERT/UPDATE</strong> is strictly unique without crashing migrations against pre-existing data.
+        </p>
+
+        <h3>Atomic Lockout SQL in <code>CustomerRepository</code> (No Lost Updates!)</h3>
+        <p>
+          A naive Java read-modify-write (<code>attempts = c.getFailedLoginAttempts() + 1; save(c);</code>) suffers a classic
+          lost-update race when 10 parallel requests hit the login endpoint at once: all 10 read <code>0</code> and write <code>1</code>,
+          defeating the lockout. FinCore solves this inside a single atomic Oracle <code>UPDATE ... CASE</code> statement:
+        </p>
+<pre><code>@Modifying
+@Query(value = """
+    UPDATE customers
+    SET failed_login_attempts =
+            CASE
+                WHEN locked_until IS NOT NULL
+                     AND locked_until &lt;= :now
+                THEN 1
+                ELSE failed_login_attempts + 1
+            END,
+        locked_until =
+            CASE
+                WHEN locked_until IS NOT NULL
+                     AND locked_until &lt;= :now
+                THEN NULL
+                WHEN failed_login_attempts + 1 &gt;= 5
+                THEN :lockUntil
+                ELSE locked_until
+            END
+    WHERE customer_id = :customerId
+    """, nativeQuery = true)
+int recordFailedLogin(
+        @Param("customerId") Long customerId,
+        @Param("now") LocalDateTime now,
+        @Param("lockUntil") LocalDateTime lockUntil);</code></pre>
+        <p>
+          Companion atomic statements in <code>CustomerRepository</code>: <code>resetFailedLogins(customerId)</code> clears both columns
+          on successful password/OTP login, and <code>clearExpiredLock(customerId, now)</code> clears only rows where
+          <code>locked_until IS NOT NULL AND locked_until &lt;= :now</code> so a concurrent thread cannot accidentally unlock an active lock.
+        </p>
+
+        <h3>Bulk Refresh Token Revocations (<code>RefreshTokenRepository</code>)</h3>
+<pre><code>// Revokes an entire compromised login chain on reuse detection
+@Modifying
+@Query("UPDATE RefreshToken rt SET rt.revokedAt = :now WHERE rt.familyId = :familyId AND rt.revokedAt IS NULL")
+int revokeFamily(@Param("familyId") String familyId, @Param("now") LocalDateTime now);
+
+// Revokes every active device session (logout-all, password reset, password change)
+@Modifying
+@Query("UPDATE RefreshToken rt SET rt.revokedAt = :now WHERE rt.customerId = :customerId AND rt.revokedAt IS NULL")
+int revokeAllForCustomer(@Param("customerId") Long customerId, @Param("now") LocalDateTime now);</code></pre>
+      </section>
+
+      <!-- SECTION 6 -->
+      <section id="sec-6" class="doc-section">
+        <div class="sec-header"><span class="sec-num">6</span><h2>Complete REST API Contract, Cookie Attributes &amp; JWT Claims</h2></div>
+        <table>
+          <thead><tr><th>Method &amp; Endpoint</th><th>Auth / Rate Limit</th><th>Request DTO &amp; Validation</th><th>Response / Side Effects</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><span class="badge badge-post">POST</span> <code>/api/auth/login</code></td>
+              <td>Public &bull; 10/min/IP</td>
+              <td><code>LoginRequest</code>: <code>email</code> (valid, &le;150), <code>password</code> (non-blank, &le;72)</td>
+              <td>200 <code>TokenLoginResponse</code> + <code>Set-Cookie: fincore_refresh</code> (401 on any failure)</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-post">POST</span> <code>/api/auth/login/otp/send</code></td>
+              <td>Public &bull; <strong>6/min/IP</strong></td>
+              <td><code>OtpLoginSendRequest</code>: <code>identifier</code> (email/mobile, &le;150)</td>
+              <td>200 <code>OtpDispatchResponse</code> (<code>otpId</code> or <code>null</code>, generic copy)</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-post">POST</span> <code>/api/auth/login/otp/verify</code></td>
+              <td>Public &bull; 10/min/IP</td>
+              <td><code>OtpLoginVerifyRequest</code>: <code>identifier</code>, <code>otpId</code>, <code>otpCode</code> (<code>^[0-9]{6}$</code>)</td>
+              <td>200 <code>TokenLoginResponse</code> + <code>Set-Cookie: fincore_refresh</code></td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-post">POST</span> <code>/api/auth/refresh</code></td>
+              <td>Cookie &bull; 10/min/IP</td>
+              <td>Cookie <code>fincore_refresh</code> (<code>required = false</code>)</td>
+              <td>200 <code>TokenLoginResponse</code> + rotated cookie (401 on missing/expired/reused)</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-post">POST</span> <code>/api/auth/logout</code></td>
+              <td>Public &bull; No limit</td>
+              <td>Cookie <code>fincore_refresh</code> (optional)</td>
+              <td>200 <code>MessageResponse</code> + clears cookie (<code>Max-Age=0</code>)</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-post">POST</span> <code>/api/auth/logout-all</code></td>
+              <td><code>ROLE_CUSTOMER</code></td>
+              <td>Bearer JWT (<code>sub</code> claim)</td>
+              <td>200 <code>MessageResponse</code>; revokes all customer rows + clears cookie</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-post">POST</span> <code>/api/auth/verify-registration</code></td>
+              <td>Public &bull; 10/min/IP</td>
+              <td><code>VerifyRegistrationRequest</code>: <code>email</code>, <code>otpId</code>, <code>otpCode</code> (6 digits)</td>
+              <td>200 <code>MessageResponse</code>; marks <code>EMAIL_VERIFIED=1</code>, <code>ACTIVE</code></td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-post">POST</span> <code>/api/auth/resend-verification</code></td>
+              <td>Public &bull; <strong>6/min/IP</strong></td>
+              <td><code>EmailRequest</code>: <code>email</code> (valid, &le;150)</td>
+              <td>200 <code>OtpDispatchResponse</code> (generic copy)</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-post">POST</span> <code>/api/auth/forgot-password</code></td>
+              <td>Public &bull; <strong>6/min/IP</strong></td>
+              <td><code>EmailRequest</code>: <code>email</code> (valid, &le;150)</td>
+              <td>200 <code>OtpDispatchResponse</code> (generic copy)</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-post">POST</span> <code>/api/auth/reset-password</code></td>
+              <td>Public &bull; 10/min/IP</td>
+              <td><code>ResetPasswordRequest</code>: <code>email</code>, <code>otpId</code>, <code>otpCode</code>, <code>newPassword</code> (12–72, upper+lower+digit+special)</td>
+              <td>200 <code>MessageResponse</code>; unlocks account &amp; revokes all refresh tokens</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-post">POST</span> <code>/api/auth/change-password</code></td>
+              <td><code>ROLE_CUSTOMER</code></td>
+              <td><code>ChangePasswordRequest</code>: <code>currentPassword</code> (&le;72), <code>newPassword</code> (12–72 complex)</td>
+              <td>200 <code>MessageResponse</code>; revokes all sessions + clears cookie</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-get">GET</span> <code>/api/auth/me</code></td>
+              <td><code>ROLE_CUSTOMER</code></td>
+              <td>Bearer JWT (no DB lookup)</td>
+              <td>200 <code>CurrentUserResponse</code> (<code>customerId, fullName, email, message</code>)</td>
+            </tr>
+            <tr>
+              <td><span class="badge badge-get">GET</span> <code>/api/auth/sandbox-inbox</code></td>
+              <td>Public (flag-gated)</td>
+              <td>Query param <code>?email=...</code></td>
+              <td>200 list of sandbox notifications, or <strong>404</strong> if <code>fincore.sandbox.inbox-enabled=false</code></td>
+            </tr>
+          </tbody>
+        </table>
+
+        <div class="card-grid">
+          <div class="info-card purple">
+            <h4>Exact Refresh Cookie Attributes (<code>AuthController</code>)</h4>
+<pre><code>Set-Cookie: fincore_refresh=&lt;256-bit-base64url&gt;;
+  Path=/api/auth;
+  Max-Age=604800;          // 7 days (0 on clear)
+  HttpOnly;                // Blocks document.cookie XSS reads
+  SameSite=Strict;         // Blocks cross-site POST sends
+  Secure                   // Controlled by fincore.cookie.secure
+                           // (false on localhost HTTP, true in prod)</code></pre>
+            <p>Scoping <code>Path=/api/auth</code> ensures the browser <strong>never</strong> transmits the high-value refresh token on regular banking API calls like <code>/api/accounts</code> or <code>/api/beneficiaries</code>.</p>
+          </div>
+          <div class="info-card blue">
+            <h4>Exact Access JWT Claims (<code>JwtService</code>)</h4>
+<pre><code>{
+  "iss":   "fincore-api",                 // fincore.jwt.issuer
+  "jti":   "f47ac10b-58cc-4372-...",      // UUID per token
+  "sub":   "42",                          // Positive numeric customerId
+  "email": "aarav@example.com",           // Verified email
+  "name":  "Aarav Sharma",                // Display full name
+  "roles": ["CUSTOMER"],                  // Fallback: ["CUSTOMER"]
+  "iat":   1735141200,                    // Issued at (epoch sec)
+  "exp":   1735142100                     // +15 min (900 sec)
+}</code></pre>
+            <p>Signed with JWS header <code>{"alg": "HS256"}</code>. Notice <code>TokenLoginResponse</code> never exposes the refresh token in JSON.</p>
+          </div>
+        </div>
+
+        <h3>Sample JSON Payloads</h3>
+        <div class="card-grid">
+          <div>
+<pre><code>// POST /api/auth/login -> 200 OK
+{
+  "accessToken": "eyJhbGciOiJIUzI1NiJ9...",
+  "tokenType": "Bearer",
+  "expiresInSeconds": 900,
+  "customerId": 42,
+  "fullName": "Aarav Sharma",
+  "email": "aarav@example.com",
+  "message": "Login successful"
+}</code></pre>
+          </div>
+          <div>
+<pre><code>// 429 Too Many Requests (LoginRateLimitInterceptor)
+// Header: Retry-After: 47
+{
+  "timestamp": "2026-12-25T15:40:12.114",
+  "status": 429,
+  "error": "Too Many Requests",
+  "message": "Too many requests. Please wait 47 seconds and try again.",
+  "path": "/api/auth/login",
+  "validationErrors": {}
+}</code></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 7 -->
+      <section id="sec-7" class="doc-section">
+        <div class="sec-header"><span class="sec-num">7</span><h2>Deep Code &amp; Concept Breakdown</h2></div>
+
+        <h3>7.1 HS256 vs RS256 (Symmetric vs Asymmetric JWT Signing)</h3>
+        <p>
+          FinCore currently uses <strong>HS256 (HMAC-SHA256)</strong> with a single Base64 secret decoded in <code>JwtConfig.jwtSecretKey()</code>
+          (hard-failing at startup if <code>keyBytes.length &lt; 32</code> — 256 bits). In a single modular monolith, the same JVM both
+          <em>signs</em> and <em>verifies</em> JWTs, so HS256 is simple, fast, and requires zero key distribution. Once split into microservices,
+          sharing the symmetric secret with 12 downstream services violates least privilege (any compromised service could forge admin JWTs).
+          That is why production distributed banks upgrade to <strong>RS256/ES256</strong>: only the Auth Service holds the private key, while
+          downstream services fetch the public key via a JWKS endpoint (<code>/.well-known/jwks.json</code>).
+        </p>
+
+        <h3>7.2 Custom <code>DelegatingOAuth2TokenValidator</code> in <code>JwtConfig</code></h3>
+        <p>
+          Default Spring Security checks only signature, <code>exp</code>, and <code>nbf</code>. FinCore composes two validators inside
+          <code>DelegatingOAuth2TokenValidator&lt;Jwt&gt;</code>: (1) <code>JwtValidators.createDefaultWithIssuer(issuer)</code> enforces exact
+          issuer match plus timestamps, and (2) a custom domain lambda rejects any token missing a positive numeric <code>sub</code>
+          (<code>matches("[1-9][0-9]*")</code>), non-blank <code>email</code>, non-blank <code>name</code>, or non-empty <code>roles</code> list.
+          Even if a buggy future producer signed a malformed token with the valid key, Resource Server rejects it with HTTP <code>401</code>.
+        </p>
+
+        <h3>7.3 Why <code>REQUIRES_NEW</code> Propagation Is Mandatory in <code>LoginAttemptService</code> &amp; <code>LoginAuditService</code></h3>
+        <p>
+          In Spring's default <code>REQUIRED</code> propagation, throwing a <code>RuntimeException</code> (such as
+          <code>InvalidCredentialsException</code>) marks the active transaction <code>rollback-only</code>. Without
+          <code>@Transactional(propagation = Propagation.REQUIRES_NEW)</code>, recording the 5th failed attempt or writing the
+          <code>FAILURE</code> audit row would silently roll back — letting an attacker try infinite passwords without ever triggering
+          lockout or leaving forensic evidence! <code>REQUIRES_NEW</code> suspends the caller's transaction, commits the lockout/audit row
+          immediately on a separate JDBC connection, and then resumes the caller (note: high contention requires sizing the HikariCP pool
+          carefully so suspended connections never starve threads).
+        </p>
+
+        <h3>7.4 Timing-Attack Defense: Pre-Computed Dummy BCrypt Hash</h3>
+        <p>
+          A BCrypt(12) comparison intentionally takes ~250–350 ms. If <code>AuthService.authenticate()</code> returned immediately when
+          <code>customer == null</code> (~2 ms DB lookup) while taking ~300 ms for a real email with a wrong password, attackers could
+          statistically enumerate registered bank customers just by measuring response latency. To close this side channel, FinCore
+          computes one dummy BCrypt(12) hash once in the <code>AuthService</code> constructor (<code>"FinCore-Timing-Defense-Dummy-99!"</code>)
+          and executes <code>passwordEncoder.matches(rawPassword, dummyPasswordHash)</code> on every unknown-email attempt.
+        </p>
+
+        <h3>7.5 Refresh Token Family Reuse Detection &amp; <code>noRollbackFor</code></h3>
+<pre><code>@Transactional(noRollbackFor = InvalidTokenException.class)
+public RotatedRefreshToken rotateToken(String rawToken, String ipAddress, String userAgent) {
+    ...
+    if (existing.getRevokedAt() != null) {
+        int revoked = refreshTokenRepository.revokeFamily(existing.getFamilyId(), now);
+        log.warn("Refresh token reuse detected for customerId={}, familyId={}, revokedCount={}",
+                existing.getCustomerId(), existing.getFamilyId(), revoked);
+        throw new InvalidTokenException("Refresh token has been revoked");
+    }
+    if (existing.getExpiresAt().isBefore(now)) {
+        existing.setRevokedAt(now);
+        refreshTokenRepository.save(existing);
+        throw new InvalidTokenException("Refresh token has expired");
+    }
+    ...
+}</code></pre>
+        <p>
+          Suppose a user logs in (family <code>F1</code>) and receives token <code>T1</code>. They refresh legitimately &rarr; <code>T1</code>
+          is marked revoked with <code>replacedByHash = sha256(T2)</code>, and <code>T2</code> is issued in family <code>F1</code>. If an
+          attacker stole <code>T1</code> earlier and replays it now, FinCore detects <code>revokedAt != null</code>, kills <strong>every</strong>
+          active token in <code>F1</code> (including the victim's <code>T2</code>), and forces re-authentication. Because throwing the unchecked
+          <code>InvalidTokenException</code> would normally roll back <code>revokeFamily(...)</code>, the explicit
+          <code>noRollbackFor = InvalidTokenException.class</code> attribute is what makes theft detection actually stick in Oracle.
+        </p>
+
+        <h3>7.6 In-Memory <code>ConcurrentHashMap</code> Rate Limiter &amp; Cleanup</h3>
+        <p>
+          <code>LoginRateLimitInterceptor</code> keeps a <code>ConcurrentHashMap&lt;String, Window&gt;</code> keyed by
+          <code>clientIP + "|" + path</code>. Using <code>map.compute(...)</code> atomically creates, resets (after 60,000 ms), or increments
+          the fixed window without lock contention across the map. Limits are <strong>10 req/min</strong> default and <strong>6 req/min</strong>
+          on strict cost/spam endpoints (<code>/register</code>, <code>/forgot-password</code>, <code>/resend-verification</code>,
+          <code>/login/otp/send</code>, <code>*/send</code>, <code>*/send-otp</code>). Every 1,000 requests (via <code>AtomicLong</code>),
+          expired entries are pruned via <code>removeIf(...)</code> to bound heap memory. Excess calls receive <code>429</code> + computed
+          <code>Retry-After</code> seconds.
+        </p>
+
+        <h3>7.7 <code>CorrelationIdFilter</code> &amp; SLF4J <code>MDC</code> Hygiene</h3>
+        <p>
+          Because Tomcat reuses worker threads across requests, failing to call <code>MDC.remove(MDC_KEY)</code> inside a
+          <code>finally</code> block leaks Customer A's correlation ID into Customer B's logs — catastrophic during incident triage.
+          <code>CorrelationIdFilter</code> also caps incoming client headers at 64 chars (preventing log-flooding/CRLF bloat) and echoes the
+          effective ID back in the <code>X-Correlation-ID</code> response header (exposed via CORS).
+        </p>
+      </section>
+
+      <!-- SECTION 8 -->
+      <section id="sec-8" class="doc-section">
+        <div class="sec-header"><span class="sec-num">8</span><h2>Security Threats Prevented &amp; Honest Scale Gaps</h2></div>
+
+        <h3><code>localStorage</code> vs In-Memory JWT + <code>HttpOnly</code> Cookie (XSS vs CSRF Trade-Off)</h3>
+        <table>
+          <thead><tr><th>Storage Strategy</th><th>XSS Impact</th><th>CSRF Impact</th><th>Page Reload UX</th></tr></thead>
+          <tbody>
+            <tr><td><strong>JWT in <code>localStorage</code></strong></td><td><strong>Critical:</strong> Any injected script calls <code>localStorage.getItem()</code> and exfiltrates the token silently for days.</td><td>Immune (JS must manually copy into <code>Authorization</code> header).</td><td>Survives reloads automatically.</td></tr>
+            <tr><td><strong>JWT in Memory + <code>HttpOnly</code> Refresh Cookie (FinCore)</strong></td><td><strong>Mitigated:</strong> Refresh cookie is invisible to JS; access JWT lives only in JS heap for &le;15 min and vanishes on tab close.</td><td>Access APIs are immune (Bearer header). Cookie endpoints (<code>/refresh</code>, <code>/logout</code>) are hardened by <code>SameSite=Strict</code>, <code>Path=/api/auth</code>, and strict CORS origins.</td><td>Seamless via silent <code>POST /api/auth/refresh</code> bootstrap in <code>App.jsx</code>.</td></tr>
+          </tbody>
+        </table>
+
+        <h3>Threat Matrix (Prevented Today)</h3>
+        <ul>
+          <li><strong>Token Replay / Cookie Theft:</strong> One-time rotation + <code>familyId</code> revocation kills both attacker and victim sessions on replay.</li>
+          <li><strong>Database Read-Leak:</strong> Passwords/OTPs are BCrypt(12); refresh tokens are SHA-256 hex digests — DB dumps yield zero usable cookies or passwords.</li>
+          <li><strong>Brute Force &amp; Credential Stuffing:</strong> Layered defense: 10/6 req/min IP throttle &rarr; BCrypt(12) CPU cost &rarr; atomic 5-fail/15-min account lockout.</li>
+          <li><strong>User Enumeration &amp; Timing Leaks:</strong> Identical <code>"Invalid email or password"</code> message, generic OTP dispatch text, and dummy BCrypt hash execution.</li>
+          <li><strong>Password Reset Survival:</strong> Both <code>resetPassword</code> and <code>changePassword</code> call <code>revokeAllForCustomer</code> so stolen refresh cookies die instantly.</li>
+          <li><strong>Clickjacking / MIME Sniffing / Referrer Leaks:</strong> Enforced by <code>X-Frame-Options: DENY</code>, <code>nosniff</code>, <code>no-referrer</code>, and HSTS.</li>
+          <li><strong>BCrypt 72-Byte Truncation Trap:</strong> All password DTOs enforce <code>@Size(max = 72)</code> so users are never misled by silently ignored trailing characters.</li>
+        </ul>
+
+        <h3>Honest Production Scale Gaps &amp; Upgrade Path</h3>
+        <div class="card-grid-3">
+          <div class="info-card red">
+            <h4>1. Single-Node Rate Limiter</h4>
+            <p><code>ConcurrentHashMap</code> lives in one JVM heap. Across <em>N</em> Kubernetes pods, an attacker gets <code>N &times; 10</code> req/min and restarts wipe counters. Also fixed windows allow 2&times; bursts at minute boundaries. <strong>Fix:</strong> Redis + Lua sliding-window counter or API Gateway (Kong/Envoy).</p>
+          </div>
+          <div class="info-card amber">
+            <h4>2. Proxy &amp; <code>X-Forwarded-For</code></h4>
+            <p><code>AuthController</code> and <code>LoginRateLimitInterceptor</code> call <code>request.getRemoteAddr()</code>. Behind an ALB/Nginx reverse proxy, every user shares the proxy's IP — locking out the entire bank on one attacker! <strong>Fix:</strong> Configure trusted proxy CIDRs with Spring's <code>ForwardedHeaderFilter</code> / Tomcat <code>RemoteIpValve</code>.</p>
+          </div>
+          <div class="info-card blue">
+            <h4>3. Secret Rotation &amp; Hardening</h4>
+            <p>HS256 uses one static env secret with no <code>kid</code> header for zero-downtime key rotation. Also <code>fincore.cookie.secure=false</code> and <code>sandbox.inbox-enabled=true</code> in dev. <strong>Fix:</strong> HashiCorp Vault / AWS KMS + RS256 JWKS with overlapping <code>kid</code>s, and enforce <code>cookie.secure=true</code> + <code>sandbox=false</code> via prod profile.</p>
+          </div>
+        </div>
+        <div class="callout sec">
+          <strong>Subtle Gaps Worth Naming in Senior Interviews:</strong> (a) An already-issued 15-min access JWT remains valid for up to 15 minutes
+          after <code>logout-all</code> or password change because JWT validation is stateless (for high-risk banks, add a Redis <code>jti</code>
+          denylist or <code>pwdChangedAt</code> check on money-movement endpoints). (b) <code>sendLoginOtp</code> and <code>forgotPassword</code>
+          return <code>otpId: null</code> when an email doesn't exist — strictly speaking, inspecting the JSON field leaks account existence even though
+          the <code>message</code> text is generic! Returning an opaque fake/signed reference or omitting <code>otpId</code> closes that subtle leak.
+        </div>
+      </section>
+
+      <!-- SECTION 9 -->
+      <section id="sec-9" class="doc-section">
+        <div class="sec-header"><span class="sec-num">9</span><h2>Testing Strategy &amp; Security Verification Checklist</h2></div>
+
+        <h3>Automated Test Suites in This Repository</h3>
+        <table>
+          <thead><tr><th>Test Class</th><th>Type</th><th>Key Assertions &amp; Implementation Nuances</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><code>AuthServiceTest</code><br><small>(6 unit tests)</small></td>
+              <td>Mockito (<code>@ExtendWith</code>)</td>
+              <td>
+                <ul>
+                  <li><code>authenticate_shouldSucceedForVerifiedActiveCustomerAndRecordAlert</code>: verifies lowercase normalization, <code>SUCCESS</code> audit log, and login alert dispatch.</li>
+                  <li><code>authenticate_shouldRunDummyBcryptCheckForUnknownEmail</code>: verifies timing defense runs even when repo returns empty. <em>Subtle detail:</em> because Mockito passes an unstubbed mock <code>PasswordEncoder</code> to the constructor, <code>dummyPasswordHash</code> is <code>null</code> in the unit test, so it asserts <code>verify(passwordEncoder).matches(eq("anypass"), isNull())</code>.</li>
+                  <li><code>authenticate_shouldBlockUnverifiedCustomer</code>: asserts <code>InvalidCredentialsException</code> + <code>BLOCKED / EMAIL_NOT_VERIFIED</code> audit row.</li>
+                  <li><code>authenticate_shouldRejectLockedAccount</code>: asserts locked future <code>lockedUntil</code> rejects login.</li>
+                  <li><code>authenticate_shouldRecordFailureOnWrongPassword</code>: asserts <code>loginAttemptService.recordFailure(3L)</code> is invoked.</li>
+                  <li><code>authenticateWithOtp_shouldSucceedForActiveCustomerByMobile</code>: verifies mobile lookup, <code>PURPOSE_LOGIN_OTP</code> consumption, and <code>resetAttempts(5L)</code>.</li>
+                </ul>
+              </td>
+            </tr>
+            <tr>
+              <td><code>RefreshTokenServiceTest</code><br><small>(2 unit tests)</small></td>
+              <td>Mockito (<code>@ExtendWith</code>)</td>
+              <td>
+                <ul>
+                  <li><code>rotateToken_shouldRevokeOldTokenAndIssueReplacementInSameFamily</code>: asserts new raw token differs, old row gets <code>revokedAt</code> &amp; <code>replacedByHash</code>, and <code>save()</code> runs twice (insert child + update parent). Uses package-private <code>RefreshTokenService.hashToken(...)</code>.</li>
+                  <li><code>rotateToken_shouldRevokeEntireFamilyWhenRevokedTokenReused</code>: replays an already-revoked token and asserts <code>InvalidTokenException</code> + <code>revokeFamily("family-compromised", ...)</code>.</li>
+                </ul>
+              </td>
+            </tr>
+            <tr>
+              <td><code>LoginAuditServiceTest</code><br><small>(1 integration test)</small></td>
+              <td><code>@SpringBootTest</code><br><code>@ActiveProfiles("test")</code></td>
+              <td>Persists a real <code>FAILURE / INVALID_CREDENTIALS</code> row with <code>customerId = null</code> and <code>correlationId = "test-correlation-001"</code> against Oracle and asserts <code>count()</code> increased.</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h3>Manual Postman / Security QA Checklist</h3>
+        <div class="card-grid">
+          <div class="info-card green">
+            <h4>Auth &amp; Session Checks</h4>
+            <ul>
+              <li>Inspect <code>Set-Cookie</code> on <code>/login</code>: confirm <code>HttpOnly</code>, <code>SameSite=Strict</code>, <code>Path=/api/auth</code>, <code>Max-Age=604800</code>.</li>
+              <li>Decode JWT payload on jwt.io: confirm <code>iss</code>, <code>jti</code>, <code>sub</code>, <code>email</code>, <code>name</code>, <code>roles</code>, and <code>exp - iat == 900</code>.</li>
+              <li>Replay an old refresh cookie after rotating once &rarr; confirm <code>401</code> and verify entire <code>FAMILY_ID</code> shows non-null <code>REVOKED_AT</code> in Oracle.</li>
+              <li>Verify <code>localStorage</code> and <code>sessionStorage</code> are completely empty after sign-in in browser DevTools.</li>
+            </ul>
+          </div>
+          <div class="info-card amber">
+            <h4>Defense &amp; Edge-Case Checks</h4>
+            <ul>
+              <li>Fire 11 rapid <code>POST /api/auth/login</code> requests &rarr; 11th returns <code>429</code> with <code>Retry-After</code> header and matching <code>ApiErrorResponse</code> JSON.</li>
+              <li>Fail password 5 times &rarr; 6th attempt with the <strong>correct</strong> password still returns generic <code>401</code> and logs <code>BLOCKED / ACCOUNT_LOCKED</code>.</li>
+              <li>Change password or call <code>/logout-all</code> &rarr; old refresh cookie from another browser/Postman returns <code>401</code> on <code>/refresh</code>.</li>
+              <li>Send custom <code>X-Correlation-ID: qa-trace-99</code> &rarr; confirm same header echoed back and stored in <code>LOGIN_AUDIT_LOGS.CORRELATION_ID</code>.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 10 -->
+      <section id="sec-10" class="doc-section">
+        <div class="sec-header"><span class="sec-num">10</span><h2>12 Senior Backend &amp; Security Interview Q&amp;As</h2></div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Architecture</span>
+          <div class="qa-q">Q1. Why didn't you just store the JWT in <code>localStorage</code> or use pure server-side sessions?</div>
+          <div class="qa-a">Pure <code>localStorage</code> JWTs survive tab closes and are trivially stolen by any XSS payload via one line of JS, with no built-in revocation. Pure server sessions force a Redis/DB lookup on every API call. FinCore combines both: a <strong>15-min HS256 JWT in JS memory</strong> (fast stateless reads, zero XSS persistence) paired with a <strong>7-day opaque SHA-256-hashed refresh token</strong> in an <code>HttpOnly; SameSite=Strict; Path=/api/auth</code> cookie for instant server-side revocation and seamless reload UX.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Transactions</span>
+          <div class="qa-q">Q2. What breaks if you remove <code>Propagation.REQUIRES_NEW</code> from <code>LoginAttemptService</code> and <code>LoginAuditService</code>?</div>
+          <div class="qa-a">If the caller runs inside a transaction and throws <code>InvalidCredentialsException</code> (an unchecked exception), Spring marks that transaction rollback-only. Both the failed-login counter increment and the <code>LOGIN_AUDIT_LOGS</code> row would roll back together — disabling brute-force lockout and erasing security evidence. <code>REQUIRES_NEW</code> commits them on a separate transaction before the exception bubbles out.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Transactions</span>
+          <div class="qa-q">Q3. Why does <code>RefreshTokenService.rotateToken()</code> specify <code>noRollbackFor = InvalidTokenException.class</code>?</div>
+          <div class="qa-a">When a revoked refresh token is replayed, <code>rotateToken()</code> calls <code>revokeFamily(...)</code> and then immediately throws <code>InvalidTokenException</code> to produce HTTP <code>401</code>. Under Spring's default rollback rule, throwing a <code>RuntimeException</code> rolls back the family revocation — leaving the attacker's other tokens active! <code>noRollbackFor</code> ensures the DB revocation commits even as the 401 exception propagates.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Concurrency</span>
+          <div class="qa-q">Q4. How does FinCore prevent race conditions when 20 parallel wrong passwords hit one account simultaneously?</div>
+          <div class="qa-a">We avoid Java read-modify-write and execute a single native SQL <code>UPDATE customers SET failed_login_attempts = CASE ... END, locked_until = CASE ... END WHERE customer_id = :id</code> in <code>CustomerRepository</code>. Oracle takes a row-level lock for the duration of the statement, serializing all 20 increments accurately so the 5th failure deterministically locks the account for 15 minutes.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Frontend / Concurrency</span>
+          <div class="qa-q">Q5. When a React dashboard fires 4 parallel API calls right after the 15-min JWT expires, why doesn't refresh rotation kill the user's session?</div>
+          <div class="qa-a">Without coordination, all 4 calls would get <code>401</code> and send 4 concurrent <code>POST /api/auth/refresh</code> requests with the same old cookie <code>T1</code>. The first rotates <code>T1 &rarr; T2</code>; the other 3 look like stolen-token replays and trigger <code>revokeFamily()</code>, forcibly logging out the legitimate user! <code>authApi.js</code> avoids this using a module-scoped <code>refreshInFlight</code> promise so all 4 callers await a single rotation.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Cryptography</span>
+          <div class="qa-q">Q6. Why hash refresh tokens with SHA-256 instead of BCrypt, whereas passwords use BCrypt(12)?</div>
+          <div class="qa-a">Passwords are human-chosen and low-entropy, so they need a deliberately slow, salted key-derivation function (BCrypt cost 12) to defeat offline brute force. Refresh tokens are 256-bit cryptographically random outputs from <code>SecureRandom</code> — infeasible to brute-force — and we need fast, deterministic O(1) indexed lookup via <code>findByTokenHash(tokenHash)</code> on every refresh without wasting 300 ms of CPU.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">AppSec</span>
+          <div class="qa-q">Q7. How did you close the timing-based user enumeration side channel on login?</div>
+          <div class="qa-a">BCrypt(12) takes ~250–350 ms; returning immediately on an unknown email would take ~2 ms, letting attackers detect registered emails by latency. <code>AuthService</code> pre-computes a dummy BCrypt(12) hash once at startup and calls <code>passwordEncoder.matches(rawPassword, dummyPasswordHash)</code> whenever <code>findByEmailIgnoreCase</code> returns empty.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Spring Security</span>
+          <div class="qa-q">Q8. Why is <code>SecurityConfig</code> configured with <code>csrf.disable()</code>? Is that safe for cookie-based <code>/api/auth/refresh</code>?</div>
+          <div class="qa-a">All resource APIs authenticate via <code>Authorization: Bearer &lt;jwt&gt;</code>, which browsers never auto-attach — so they are inherently CSRF-immune. Only <code>/api/auth/refresh</code> and <code>/api/auth/logout</code> read the cookie, and FinCore protects them with <code>SameSite=Strict</code>, <code>Path=/api/auth</code>, and an explicit CORS allowlist (never <code>*</code> with credentials). For legacy browsers or cross-subdomain SSO, adding a double-submit CSRF token or checking the <code>Origin</code> header on <code>/refresh</code> is the next hardening step.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Spring Security</span>
+          <div class="qa-q">Q9. What happens if someone steals a valid JWT signing secret and mints a token with missing <code>roles</code> or non-numeric <code>sub</code>?</div>
+          <div class="qa-a"><code>JwtConfig.jwtDecoder()</code> wraps <code>JwtValidators.createDefaultWithIssuer(issuer)</code> together with a custom validator inside <code>DelegatingOAuth2TokenValidator</code>. Even with a valid HS256 signature and unexpired timestamp, any JWT failing <code>sub.matches("[1-9][0-9]*")</code>, non-blank <code>email</code>/<code>name</code>, or non-empty <code>roles</code> is rejected with <code>401 invalid_token</code>.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Spring MVC</span>
+          <div class="qa-q">Q10. Why does <code>LoginRateLimitInterceptor</code> manually format JSON with <code>response.getWriter()</code> instead of throwing an exception?</div>
+          <div class="qa-a"><code>@RestControllerAdvice</code> (<code>GlobalExceptionHandler</code>) only intercepts exceptions raised inside controller invocation. Because a <code>HandlerInterceptor.preHandle()</code> runs before the controller is invoked, returning <code>false</code> and writing the <code>ApiErrorResponse</code>-shaped JSON + <code>Retry-After</code> header directly guarantees clients always receive consistent error JSON.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">API Security</span>
+          <div class="qa-q">Q11. Did you spot any subtle user-enumeration leak left in the OTP dispatch endpoints?</div>
+          <div class="qa-a">Yes — great catch to volunteer proactively. While <code>sendLoginOtp</code>, <code>resendVerification</code>, and <code>forgotPassword</code> all return identical generic <code>message</code> strings, they populate <code>otpId</code> with a numeric DB ID when an eligible account exists and <code>null</code> otherwise. An attacker inspecting the JSON body can distinguish registered accounts. Production fix: omit <code>otpId</code> from the client contract (look up the latest active OTP by customer + purpose) or return an opaque dummy token.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Scale / Distributed Systems</span>
+          <div class="qa-q">Q12. What are the first 3 things you would change before deploying FinCore Auth to 10 Kubernetes pods behind an ALB?</div>
+          <div class="qa-a">(1) Replace <code>ConcurrentHashMap</code> in <code>LoginRateLimitInterceptor</code> with Redis + Lua sliding-window counters so limits are cluster-wide and survive restarts. (2) Enable trusted-proxy IP resolution (<code>ForwardedHeaderFilter</code> / <code>RemoteIpValve</code>) so <code>getRemoteAddr()</code> doesn't collapse all customers onto the ALB IP. (3) Migrate HS256 to RS256/ES256 with Vault/KMS-managed rotating keys and a JWKS endpoint so downstream microservices verify tokens without holding the signing secret, plus enforce <code>fincore.cookie.secure=true</code> and <code>sandbox.inbox-enabled=false</code>.</div>
+        </div>
+      </section>
+
+      <nav class="page-nav">
+        <a href="module-01-customer-registration-profile.html">&larr; Module 01: Customer Registration &amp; Profile</a>
+        <a href="index.html">Handbook Index</a>
+        <a href="module-03-bank-accounts-kyc-freeze.html">Module 03: Bank Accounts &amp; Freeze Engine &rarr;</a>
+      </nav>
+    </main>
+  </div>
+</body>
+</html>
