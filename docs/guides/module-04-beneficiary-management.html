@@ -1,0 +1,645 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Module 04: Beneficiary Management &amp; Cooling-Off Limits — FinCore Guide</title>
+  <link rel="stylesheet" href="guide.css" />
+</head>
+<body>
+  <div class="guide-shell">
+    <aside class="toc">
+      <a href="index.html" class="toc-brand">
+        <div class="toc-mark">F</div>
+        <div><strong>FINCORE GUIDES</strong><span>Architecture &amp; Interview Hub</span></div>
+      </a>
+      <a href="index.html" class="toc-home">&larr; All Modules Hub</a>
+      <div class="toc-label">On This Page</div>
+      <a href="#sec-1">1. Executive Overview</a>
+      <a href="#sec-2">2. Requirement Gathering</a>
+      <a href="#sec-3">3. Architecture &amp; Layers</a>
+      <a href="#sec-4">4. Execution Flows</a>
+      <a href="#sec-5">5. Oracle DB &amp; SQL Deep Dive</a>
+      <a href="#sec-6">6. REST API Contract (9 Endpoints)</a>
+      <a href="#sec-7">7. Deep Code &amp; Concepts</a>
+      <a href="#sec-8">8. Security &amp; Fund Transfer Integration</a>
+      <a href="#sec-9">9. Testing Strategy &amp; Matrix</a>
+      <a href="#sec-10">10. 12 Senior Interview Q&amp;As</a>
+      <div class="toc-label">Navigate Modules</div>
+      <a href="module-01-customer-registration-profile.html">01. Customer &amp; KYC</a>
+      <a href="module-02-auth-jwt-security.html">02. Auth, JWT &amp; Security</a>
+      <a href="module-03-bank-accounts-kyc-freeze.html">03. Bank Accounts &amp; Freeze</a>
+      <a href="module-05-otp-notification-service.html">05. OTP &amp; Notifications</a>
+      <a href="module-06-frontend-architecture-testing.html">06. React &amp; Testing</a>
+    </aside>
+
+    <main class="main">
+      <header class="hero">
+        <span class="hero-kicker">FinCore Digital Banking &bull; Module 04 Engineering Guide</span>
+        <h1>Beneficiary Management, OTP Activation &amp; 24-Hour Cooling-Off Engine</h1>
+        <p>
+          Complete system design, Oracle 23ai schema deep dive, execution flows, REST contract, fraud-prevention
+          mechanics, and senior interview preparation for FinCore&rsquo;s payee lifecycle module spanning React 19,
+          Spring Boot 4.1.1, OTP verification, and append-only compliance auditing.
+        </p>
+        <div class="hero-stats">
+          <div class="hero-stat"><div class="lbl">REST Endpoints</div><div class="val">9 Secured Routes</div></div>
+          <div class="hero-stat"><div class="lbl">Cooling-Off Cap</div><div class="val">&#8377;50,000 / 24h</div></div>
+          <div class="hero-stat"><div class="lbl">Oracle Objects</div><div class="val">2 Tables &bull; 3 Indexes</div></div>
+          <div class="hero-stat"><div class="lbl">Codebase</div><div class="val">15 Java &bull; 2 React</div></div>
+        </div>
+      </header>
+
+      <!-- SECTION 1 -->
+      <section id="sec-1" class="doc-section">
+        <div class="sec-header"><span class="sec-num">1</span><h2>Executive Overview &amp; Real-World Banking Context</h2></div>
+        <p>
+          In retail banking apps such as <strong>SBI YONO</strong>, <strong>HDFC NetBanking</strong>, and
+          <strong>ICICI iMobile</strong>, customers cannot immediately wire &#8377;2,00,000 to an arbitrary account
+          number the moment they paste it into a transfer screen. Instead, every payee passes through a gated
+          <strong>beneficiary registration pipeline</strong>: enter the account twice, verify ownership of the
+          banking session with a fresh out-of-band OTP, and enforce a temporary <strong>cooling-off window</strong>
+          with a reduced transfer ceiling (typically &#8377;50,000 for the first 24 hours).
+        </p>
+        <p>
+          This friction is intentional risk engineering, not legacy UX. If an attacker steals a customer&rsquo;s
+          session token or phishes their password (account takeover, ATO), their first move is almost always adding
+          a mule account and draining the balance before the victim reacts. FinCore&rsquo;s Module 4 implements this
+          exact defense-in-depth lifecycle before Module 5 (Fund Transfer) is even allowed to move money.
+        </p>
+        <div class="card-grid-3">
+          <div class="info-card teal">
+            <h4>Blast-Radius Containment</h4>
+            <p>Even if a fraudster bypasses login, they cannot activate a payee without a 6-digit BCrypt-hashed OTP, and transfers stay capped at <code>coolingLimit</code> (max &#8377;50,000) for 24 hours.</p>
+          </div>
+          <div class="info-card blue">
+            <h4>Mistype Elimination</h4>
+            <p>Double-entry confirmation (<code>accountNumber</code> vs <code>confirmAccountNumber</code>), RBI IFSC regex validation, and authoritative lookup of <code>INTERNAL</code> FinCore accounts prevent irreversible misdirected wires.</p>
+          </div>
+          <div class="info-card purple">
+            <h4>Regulatory Auditability</h4>
+            <p>Soft deletion (<code>STATUS = 'DELETED'</code>) plus an immutable <code>BENEFICIARY_AUDIT_LOGS</code> trail satisfy dispute forensics and preserve historical foreign-key integrity for past transfers.</p>
+          </div>
+        </div>
+        <div class="callout tip">
+          <strong>Package Scope Verified in Repo:</strong> Backend lives in <code>src/main/java/com/fincore/beneficiary/</code>
+          (15 classes/records/interfaces), database DDL in <code>src/main/resources/db/module4_beneficiaries.sql</code>,
+          unit tests in <code>src/test/java/com/fincore/beneficiary/BeneficiaryServiceImplTest.java</code>, and React UI
+          in <code>frontend/src/pages/BeneficiariesPage.jsx</code> + <code>frontend/src/api/beneficiaryApi.js</code>.
+          Note: while the hub page links next to <code>module-05-otp-notification-service.html</code>, within the
+          banking domain narrative we also distinguish downstream <strong>Fund Transfer</strong> consumption rules clearly.
+        </div>
+      </section>
+
+      <!-- SECTION 2 -->
+      <section id="sec-2" class="doc-section">
+        <div class="sec-header"><span class="sec-num">2</span><h2>Requirement Gathering (Functional, Non-Functional &amp; Fraud)</h2></div>
+        <p>Before writing a single JPA entity or SQL constraint, banking engineering breaks requirements into three non-negotiable categories.</p>
+        <div class="card-grid">
+          <div class="info-card blue">
+            <h4>Functional Requirements (FR)</h4>
+            <ul>
+              <li><strong>FR-1 Dual Payee Types:</strong> Support <code>INTERNAL</code> (FinCore-to-FinCore) and <code>EXTERNAL</code> (NEFT/IMPS/RTGS via IFSC + bank name).</li>
+              <li><strong>FR-2 Payee Verification Gate:</strong> Newly registered payees start in <code>PENDING_OTP</code> with <code>IS_VERIFIED = 0</code>; only valid OTP confirmation transitions them to <code>ACTIVE</code>.</li>
+              <li><strong>FR-3 Cooling-Off Cap:</strong> Upon OTP activation, apply a 24-hour cap of <code>min(dailyTransferLimit, 50000.0000)</code> and expose real-time <code>effectiveLimitNow</code>.</li>
+              <li><strong>FR-4 Mutable vs Immutable Fields:</strong> Allow editing only <code>nickname</code> and <code>dailyTransferLimit</code> (&#8377;100 to &#8377;10,00,000). Account number and IFSC remain immutable.</li>
+              <li><strong>FR-5 Lifecycle Controls:</strong> Toggle <code>ACTIVE &harr; INACTIVE</code>, soft-delete (<code>DELETED</code>), resend OTP, and view newest-first audit history even after deletion.</li>
+              <li><strong>FR-6 Re-Add After Delete:</strong> Deleting a payee must allow the same customer to add that exact account+IFSC again later without constraint errors.</li>
+            </ul>
+          </div>
+          <div class="info-card purple">
+            <h4>Non-Functional Requirements (NFR)</h4>
+            <ul>
+              <li><strong>NFR-1 Monetary Precision:</strong> Zero <code>double</code>/<code>float</code> math; strictly <code>BigDecimal</code> in Java and Oracle <code>NUMBER(19,4)</code> in DB (rounded to 2 decimals in responses).</li>
+              <li><strong>NFR-2 Concurrency Safety:</strong> Optimistic locking via JPA <code>@Version</code> plus Oracle unique index <code>UK_BENEF_CUST_ACCT_ACTIVE</code> as the final race-condition guard.</li>
+              <li><strong>NFR-3 Tenant Isolation (Zero IDOR):</strong> Every endpoint derives <code>customerId</code> strictly from signed JWT <code>sub</code>; never trust request body/path customer IDs.</li>
+              <li><strong>NFR-4 PII Masking:</strong> Never expose full saved account numbers in API responses or error messages (show only last 4 digits with minimum four <code>X</code> masks).</li>
+              <li><strong>NFR-5 Latency &amp; Indexing:</strong> Composite indexes cover customer list reads and per-beneficiary descending audit timelines with sub-10ms index range scans.</li>
+              <li><strong>NFR-6 Atomicity:</strong> State changes, OTP consumption, and audit-log inserts share a single <code>@Transactional</code> boundary.</li>
+            </ul>
+          </div>
+        </div>
+        <h3>Fraud Prevention &amp; Edge-Case Requirements</h3>
+        <table>
+          <thead><tr><th>Threat / Edge Case</th><th>Required System Behavior</th><th>FinCore Enforcement Point</th></tr></thead>
+          <tbody>
+            <tr><td>Session hijack / ATO payee injection</td><td>Unverified payee cannot receive funds; OTP sent out-of-band via Email/SMS</td><td><code>STATUS = 'PENDING_OTP'</code> + <code>OtpService.PURPOSE_BENEFICIARY_ADD</code></td></tr>
+            <tr><td>Rapid drainage after stolen OTP</td><td>Cap transfers for 24 hours post-activation</td><td><code>coolingOffEndsAt = now + 24h</code>, <code>coolingLimit &le; 50000</code></td></tr>
+            <tr><td>Account-number swap via edit API</td><td>Prevent mutating <code>accountNumber</code> or <code>ifscCode</code> on verified payees</td><td><code>UpdateBeneficiaryRequest</code> omits account/IFSC fields</td></tr>
+            <tr><td>Single-digit typo in destination A/C</td><td>Reject submission if both inputs do not match identically</td><td><code>!acctNo.equals(confirmAcctNo)</code> &rarr; HTTP <code>400</code></td></tr>
+            <tr><td>Self-transfer disguised as payee</td><td>Block adding own FinCore account as <code>INTERNAL</code> beneficiary</td><td><code>target.getCustomerId().equals(customerId)</code> &rarr; HTTP <code>400</code></td></tr>
+            <tr><td>Closed internal target account</td><td>Reject registration against closed FinCore accounts</td><td><code>"CLOSED".equals(target.getStatus())</code> &rarr; HTTP <code>400</code></td></tr>
+            <tr><td>Double-click duplicate submission</td><td>Return HTTP <code>409 Conflict</code> without creating duplicate rows</td><td>Pre-check query + <code>UK_BENEF_CUST_ACCT_ACTIVE</code></td></tr>
+            <tr><td>Cross-customer enumeration (IDOR)</td><td>Return identical <code>404</code> for non-existent, deleted, or other user&rsquo;s ID</td><td><code>findByBeneficiaryIdAndCustomerIdAndStatusNot</code></td></tr>
+            <tr><td>Bypassing OTP via activate endpoint</td><td>Block <code>PATCH /activate</code> if payee was never OTP-verified</td><td><code>if (!b.isVerified()) throw BeneficiaryOperationException</code></td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- SECTION 3 -->
+      <section id="sec-3" class="doc-section">
+        <div class="sec-header"><span class="sec-num">3</span><h2>Architecture Diagram &amp; Layer Breakdown</h2></div>
+        <p>
+          Module 4 follows FinCore&rsquo;s strict layered modular-monolith design: React handles presentation and
+          optimistic UI state, Spring Security validates identity before controllers execute, the service layer owns
+          all transactional banking rules, and Oracle 23ai enforces final structural invariants.
+        </p>
+        <div class="flow-diagram">
+          <div class="flow-row">
+            <div class="flow-box ui"><strong>BeneficiariesPage.jsx</strong><span>Form, List, OTP Box, Modal</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box ui"><strong>beneficiaryApi.js</strong><span>authorizedFetch + Bearer</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box sec"><strong>SecurityFilterChain</strong><span>JWT + ROLE_CUSTOMER</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box api"><strong>BeneficiaryController</strong><span>@Valid + jwt.getSubject()</span></div>
+          </div>
+          <div class="flow-row" style="margin-top:0.85rem;">
+            <div class="flow-box svc"><strong>BeneficiaryServiceImpl</strong><span>@Transactional Rules</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box svc"><strong>OtpService</strong><span>BCrypt OTP + @Async Mail/SMS</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box db"><strong>Repositories (JPA)</strong><span>Beneficiary, Audit, Account</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box db"><strong>Oracle 23ai Free</strong><span>Tables, CHK, FBU Index</span></div>
+          </div>
+        </div>
+        <table>
+          <thead><tr><th>Layer</th><th>Files</th><th>Exact Responsibility</th></tr></thead>
+          <tbody>
+            <tr><td><strong>UI &amp; API Client</strong></td><td><code>BeneficiariesPage.jsx</code><br/><code>beneficiaryApi.js</code></td><td>Renders payee cards with INR formatting, cooling-off pills, inline 6-digit OTP input, sandbox inbox panel, and audit timeline modal. Uses <code>authorizedFetch</code> for Bearer JWT + 401 auto-refresh retry.</td></tr>
+            <tr><td><strong>Web / Security Boundary</strong></td><td><code>BeneficiaryController.java</code><br/><code>Add/Confirm/Update*Request.java</code></td><td>Class-level <code>@PreAuthorize("hasRole('CUSTOMER')")</code>, Jakarta <code>@Valid</code> record DTO validation, and <code>extractCustomerId(jwt)</code> reading signed <code>sub</code> claim.</td></tr>
+            <tr><td><strong>Domain Service</strong></td><td><code>BeneficiaryService.java</code><br/><code>BeneficiaryServiceImpl.java</code></td><td>Orchestrates double-entry check, <code>INTERNAL</code> account lookup, IFSC regex, limit clamping, OTP issuance/consumption, soft delete, dynamic cooling-off computation, masking, and audit recording.</td></tr>
+            <tr><td><strong>Cross-Module Dependencies</strong></td><td><code>BankAccountRepository</code><br/><code>OtpService</code></td><td>Reads authoritative target <code>BANK_ACCOUNTS</code> row for <code>INTERNAL</code> payees; issues and consumes <code>BENEFICIARY_ADD</code> OTPs (30s cooldown, 5/hr limit, 5m TTL, 3 max attempts).</td></tr>
+            <tr><td><strong>Error Translation</strong></td><td><code>BeneficiaryNotFoundException</code><br/><code>BeneficiaryOperationException</code><br/><code>DuplicateBeneficiaryException</code></td><td>Translated centrally by <code>GlobalExceptionHandler</code> into structured <code>ApiErrorResponse</code> JSON (<code>404</code>, <code>400</code>, <code>409</code>), hiding raw SQL constraint names.</td></tr>
+            <tr><td><strong>Persistence &amp; Schema</strong></td><td><code>Beneficiary.java</code>, <code>BeneficiaryAuditLog.java</code><br/><code>module4_beneficiaries.sql</code></td><td>Entities with <code>@Version</code>, <code>@PrePersist</code>/<code>@PreUpdate</code> timestamps, append-only audit entity (no setters), Oracle check constraints, and function-based unique index.</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- SECTION 4 -->
+      <section id="sec-4" class="doc-section">
+        <div class="sec-header"><span class="sec-num">4</span><h2>Complete Execution Flows (Previous &rarr; Current &rarr; Next)</h2></div>
+        <p>Every user action in Module 4 follows a predictable <strong>Previous &rarr; Current &rarr; Next</strong> contract so state transitions are deterministic and auditable.</p>
+
+        <h3>4.1 Add Beneficiary (<code>INTERNAL</code> vs <code>EXTERNAL</code>)</h3>
+        <div class="flow-diagram">
+          <div class="flow-row">
+            <div class="flow-box ui"><strong>Previous</strong><span>User submits Add form<br/>(double A/C entry)</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box api"><strong>DTO Guard</strong><span>@Valid regex, @Size,<br/>@DecimalMin/@Max</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box svc"><strong>Type Branch</strong><span>INTERNAL: DB lookup<br/>EXTERNAL: IFSC + bank</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box svc"><strong>OTP + Clamp</strong><span>cooling = min(daily, 50k)<br/>sendBeneficiaryOtp()</span></div>
+            <div class="flow-arrow">&rarr;</div>
+            <div class="flow-box db"><strong>Next</strong><span>INSERT PENDING_OTP +<br/>CREATED audit &rarr; 201</span></div>
+          </div>
+        </div>
+        <ul>
+          <li><strong>Previous:</strong> <code>BeneficiariesPage#handleAdd</code> trims/uppercases <code>ifscCode</code> (only for <code>EXTERNAL</code>), casts <code>dailyTransferLimit</code> to <code>Number</code>, and calls <code>POST /api/beneficiaries</code>.</li>
+          <li><strong>Current (<code>BeneficiaryServiceImpl#addBeneficiary</code>):</strong> Checks <code>accountNumber.equals(confirmAccountNumber)</code>.
+            For <code>INTERNAL</code>, queries <code>bankAccountRepository.findByAccountNumber(acctNo)</code>; rejects missing, <code>CLOSED</code>, or self-owned accounts; copies authoritative <code>target.getIfscCode()</code> and sets <code>bankName = "FinCore Bank"</code>.
+            For <code>EXTERNAL</code>, requires non-blank IFSC matching <code>^[A-Z]{4}0[A-Z0-9]{6}$</code> and non-blank bank name.
+            Next checks duplicate non-deleted payee, computes <code>coolingLimit = dailyLimit.min(50000.0000)</code>, calls <code>otpService.sendBeneficiaryOtp(customerId)</code>, saves <code>Beneficiary</code> (<code>PENDING_OTP</code>, <code>IS_VERIFIED=0</code>), and inserts <code>CREATED</code> audit row.</li>
+          <li><strong>Next:</strong> Returns HTTP <code>201 Created</code> with <code>pendingOtpId</code> populated. UI opens inline 6-digit OTP box and refreshes the list. Note: if <code>otpService</code> throws <code>OtpRateLimitException</code> (HTTP <code>429</code>), the whole transaction rolls back cleanly with zero orphan rows!</li>
+        </ul>
+
+        <h3>4.2 Confirm Beneficiary via OTP (<code>PENDING_OTP &rarr; ACTIVE</code>)</h3>
+        <ul>
+          <li><strong>Previous:</strong> User reads the 6-digit OTP from Email/SMS (or <em>Sandbox Inbox</em> via <code>GET /api/otp/sandbox-inbox</code>) and submits <code>POST /api/beneficiaries/{id}/confirm</code> with <code>{ otpId, otpCode }</code>.</li>
+          <li><strong>Current (<code>confirmBeneficiary</code>):</strong> Loads via <code>findOwned</code> (rejects missing/deleted/other customer with <code>404</code>). Asserts status is strictly <code>PENDING_OTP</code> (else <code>400</code>). Calls <code>otpService.verifyAndConsumeOtp(customerId, "BENEFICIARY_ADD", otpId, otpCode)</code> which checks ownership, purpose, reuse, 5-min expiry, 3-attempt cap, and BCrypt match, then stamps <code>usedAt</code>. Sets <code>status="ACTIVE"</code>, <code>verified=true</code>, <code>activatedAt=now</code>, <code>coolingOffEndsAt=now.plusHours(24)</code>, and writes <code>OTP_CONFIRMED</code> audit entry.</li>
+          <li><strong>Next:</strong> Returns <code>200 OK</code> with <code>inCoolingOff: true</code> and <code>effectiveLimitNow</code> capped at <code>coolingLimit</code>. UI closes OTP box and displays the cooling-off timestamp pill.</li>
+        </ul>
+
+        <h3>4.3 Resend OTP (<code>OtpController</code> Cross-Module Flow)</h3>
+        <ul>
+          <li><strong>Previous:</strong> User clicks <em>Resend OTP</em> on a <code>PENDING_OTP</code> card in <code>BeneficiariesPage</code>.</li>
+          <li><strong>Current:</strong> Calls <code>POST /api/otp/beneficiary/send</code> (not under <code>/api/beneficiaries</code>). <code>OtpService#sendBeneficiaryOtp</code> enforces a 30-second cooldown and max 5 OTPs/hour/purpose (HTTP <code>429</code> + <code>Retry-After</code>), hashes a new <code>SecureRandom</code> 6-digit code with BCrypt, saves a new <code>OTP_VERIFICATIONS</code> row, and dispatches asynchronously via <code>NotificationService</code>.</li>
+          <li><strong>Next:</strong> React updates local <code>confirming</code> state with the newly issued <code>res.otpId</code> and refreshes Sandbox Inbox if open.</li>
+        </ul>
+
+        <h3>4.4 Update Nickname &amp; Daily Limit (<code>PUT /api/beneficiaries/{id}</code>)</h3>
+        <ul>
+          <li><strong>Previous:</strong> Exported in <code>beneficiaryApi.js#updateBeneficiary</code> (ready for Postman/API clients; UI edit modal not yet wired in <code>BeneficiariesPage.jsx</code>).</li>
+          <li><strong>Current (<code>updateBeneficiary</code>):</strong> Loads via <code>findOwned</code> (non-deleted), scales <code>dailyTransferLimit</code> to 4 decimals (<code>HALF_UP</code>), updates <code>nickname</code> (blank normalized to <code>null</code>), and <strong>clamps <code>coolingLimit</code> downward</strong> if <code>coolingLimit &gt; newLimit</code> so Oracle&rsquo;s <code>CHK_BENEF_LIMITS</code> constraint never fails. Writes <code>UPDATED</code> audit row (<code>oldStatus == newStatus</code>).</li>
+          <li><strong>Next:</strong> Returns updated <code>BeneficiaryResponse</code> with recomputed <code>effectiveLimitNow</code>.</li>
+        </ul>
+
+        <h3>4.5 Activate / Deactivate (<code>ACTIVE &harr; INACTIVE</code>)</h3>
+        <ul>
+          <li><strong>Deactivate (<code>PATCH /{id}/deactivate</code>):</strong> Requires <code>status == "ACTIVE"</code> (cannot deactivate <code>PENDING_OTP</code> or already-inactive). Sets <code>INACTIVE</code> and logs <code>DEACTIVATED</code> audit. Does <em>not</em> reset or extend <code>coolingOffEndsAt</code>.</li>
+          <li><strong>Activate (<code>PATCH /{id}/activate</code>):</strong> Checks <code>b.isVerified()</code> first (blocks unverified bypass!), rejects if already <code>ACTIVE</code>, transitions <code>INACTIVE &rarr; ACTIVE</code>, logs <code>ACTIVATED</code> audit. Existing cooling-off timestamp continues naturally based on wall-clock time.</li>
+        </ul>
+
+        <h3>4.6 Soft Delete (<code>DELETE /api/beneficiaries/{id}</code>)</h3>
+        <ul>
+          <li><strong>Previous:</strong> Customer clicks <em>Remove</em> on any non-deleted payee (<code>PENDING_OTP</code>, <code>ACTIVE</code>, or <code>INACTIVE</code>).</li>
+          <li><strong>Current (<code>deleteBeneficiary</code>):</strong> Loads via <code>findOwned</code>, captures <code>oldStatus</code>, sets <code>status = "DELETED"</code> and <code>deletedAt = LocalDateTime.now()</code>, saves row, records <code>DELETED</code> audit log. No SQL <code>DELETE</code> is ever executed.</li>
+          <li><strong>Next:</strong> Returns HTTP <code>204 No Content</code>. Row immediately vanishes from <code>GET /api/beneficiaries</code>, and Oracle&rsquo;s function-based unique index releases the <code>(customerId, accountNumber, ifscCode)</code> slot for future re-addition.</li>
+        </ul>
+
+        <h3>4.7 Audit History Timeline (<code>GET /api/beneficiaries/{id}/history</code>)</h3>
+        <ul>
+          <li><strong>Previous:</strong> Customer clicks <em>History</em> on a payee card (or queries directly by ID even after soft deletion).</li>
+          <li><strong>Current (<code>getBeneficiaryHistory</code>):</strong> Intentionally calls <code>beneficiaryRepository.findById(id).filter(item -&gt; item.getCustomerId().equals(customerId))</code> instead of <code>findOwned</code> so customers and compliance tools can inspect audit trails even for <code>DELETED</code> payees while still returning <code>404</code> for other users&rsquo; IDs. Queries <code>findByBeneficiaryIdOrderByPerformedAtDesc</code> backed by <code>IDX_BENEF_AUDIT_BENEF_ID</code>.</li>
+          <li><strong>Next:</strong> Returns list of immutable <code>BeneficiaryAuditResponse</code> records (omitting internal <code>customerId</code>/<code>beneficiaryId</code>).</li>
+        </ul>
+      </section>
+
+      <!-- SECTION 5 -->
+      <section id="sec-5" class="doc-section">
+        <div class="sec-header"><span class="sec-num">5</span><h2>Oracle Database Design &amp; SQL Deep Dive</h2></div>
+        <p>FinCore stores Module 4 state in two Oracle 23ai Free tables under schema <code>FINCORE_APP</code> (<code>src/main/resources/db/module4_beneficiaries.sql</code>). Every critical invariant is double-enforced at the database layer so even raw SQL scripts or multi-pod race conditions cannot corrupt data.</p>
+
+        <h3>5.1 <code>BENEFICIARIES</code> Table DDL</h3>
+        <pre><code>CREATE TABLE BENEFICIARIES (
+    BENEFICIARY_ID        NUMBER(19)     GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    CUSTOMER_ID           NUMBER(19)     NOT NULL,
+    BENEFICIARY_TYPE      VARCHAR2(20)   NOT NULL,
+    BENEFICIARY_NAME      VARCHAR2(100)  NOT NULL,
+    NICKNAME              VARCHAR2(40)   NULL,
+    ACCOUNT_NUMBER        VARCHAR2(20)   NOT NULL,
+    IFSC_CODE             VARCHAR2(11)   NOT NULL,
+    BANK_NAME             VARCHAR2(100)  NOT NULL,
+    DAILY_TRANSFER_LIMIT  NUMBER(19, 4)  DEFAULT 100000.0000 NOT NULL,
+    COOLING_LIMIT         NUMBER(19, 4)  DEFAULT 50000.0000 NOT NULL,
+    STATUS                VARCHAR2(20)   DEFAULT 'PENDING_OTP' NOT NULL,
+    IS_VERIFIED           NUMBER(1)      DEFAULT 0 NOT NULL,
+    OTP_ID                NUMBER(19)     NULL,
+    ACTIVATED_AT          TIMESTAMP      NULL,
+    COOLING_OFF_ENDS_AT   TIMESTAMP      NULL,
+    DELETED_AT            TIMESTAMP      NULL,
+    VERSION               NUMBER(19)     DEFAULT 0 NOT NULL,
+    CREATED_AT            TIMESTAMP      DEFAULT SYSTIMESTAMP NOT NULL,
+    UPDATED_AT            TIMESTAMP      DEFAULT SYSTIMESTAMP NOT NULL,
+    CONSTRAINT FK_BENEF_CUSTOMER FOREIGN KEY (CUSTOMER_ID) REFERENCES CUSTOMERS (CUSTOMER_ID),
+    CONSTRAINT FK_BENEF_OTP      FOREIGN KEY (OTP_ID)      REFERENCES OTP_VERIFICATIONS (OTP_ID),
+    CONSTRAINT CHK_BENEF_TYPE    CHECK (BENEFICIARY_TYPE IN ('INTERNAL', 'EXTERNAL')),
+    CONSTRAINT CHK_BENEF_STATUS  CHECK (STATUS IN ('PENDING_OTP', 'ACTIVE', 'INACTIVE', 'DELETED')),
+    CONSTRAINT CHK_BENEF_VERIFY  CHECK (IS_VERIFIED IN (0, 1)),
+    CONSTRAINT CHK_BENEF_LIMITS  CHECK (
+        DAILY_TRANSFER_LIMIT &gt; 0
+        AND COOLING_LIMIT &gt; 0
+        AND COOLING_LIMIT &lt;= DAILY_TRANSFER_LIMIT
+    )
+);
+
+CREATE INDEX IDX_BENEF_CUST_STATUS ON BENEFICIARIES (CUSTOMER_ID, STATUS);</code></pre>
+
+        <h3>5.2 <code>BENEFICIARY_AUDIT_LOGS</code> Table DDL</h3>
+        <pre><code>CREATE TABLE BENEFICIARY_AUDIT_LOGS (
+    AUDIT_ID        NUMBER(19)     GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    BENEFICIARY_ID  NUMBER(19)     NOT NULL,
+    CUSTOMER_ID     NUMBER(19)     NOT NULL,
+    ACTION          VARCHAR2(30)   NOT NULL,
+    OLD_STATUS      VARCHAR2(20)   NULL,
+    NEW_STATUS      VARCHAR2(20)   NOT NULL,
+    DETAILS         VARCHAR2(255)  NULL,
+    PERFORMED_AT    TIMESTAMP      DEFAULT SYSTIMESTAMP NOT NULL,
+    CONSTRAINT FK_BENEF_AUDIT_BENEF FOREIGN KEY (BENEFICIARY_ID) REFERENCES BENEFICIARIES (BENEFICIARY_ID),
+    CONSTRAINT CHK_BENEF_AUDIT_ACT  CHECK (
+        ACTION IN ('CREATED', 'OTP_CONFIRMED', 'UPDATED', 'ACTIVATED', 'DEACTIVATED', 'DELETED')
+    )
+);
+
+CREATE INDEX IDX_BENEF_AUDIT_BENEF_ID ON BENEFICIARY_AUDIT_LOGS (BENEFICIARY_ID, PERFORMED_AT DESC);</code></pre>
+
+        <h3>5.3 Deep Dive: Oracle Function-Based Unique Index (<code>UK_BENEF_CUST_ACCT_ACTIVE</code>)</h3>
+        <p>
+          A naive <code>UNIQUE (CUSTOMER_ID, ACCOUNT_NUMBER, IFSC_CODE)</code> breaks real banking UX: the moment a
+          customer soft-deletes a payee (<code>STATUS = 'DELETED'</code>) and later tries to re-add them, Oracle throws
+          <code>ORA-00001</code>. On PostgreSQL or SQL Server you would write a <em>filtered/partial unique index</em>
+          (<code>CREATE UNIQUE INDEX ... WHERE STATUS &lt;&gt; 'DELETED'</code>). Oracle does <strong>not</strong>
+          support a <code>WHERE</code> clause on unique indexes — instead, you exploit a fundamental Oracle B-tree rule:
+        </p>
+        <div class="callout warn">
+          <strong>Oracle B-Tree Secret:</strong> Oracle does <strong>NOT</strong> store index entries where <em>every</em>
+          indexed key expression evaluates to <code>NULL</code>. By wrapping all three columns in
+          <code>CASE WHEN STATUS &lt;&gt; 'DELETED' THEN col END</code> (with no <code>ELSE</code>, so it yields <code>NULL</code>),
+          all soft-deleted rows disappear from the unique index!
+        </div>
+        <pre><code>CREATE UNIQUE INDEX UK_BENEF_CUST_ACCT_ACTIVE ON BENEFICIARIES (
+    CASE WHEN STATUS &lt;&gt; 'DELETED' THEN CUSTOMER_ID END,
+    CASE WHEN STATUS &lt;&gt; 'DELETED' THEN ACCOUNT_NUMBER END,
+    CASE WHEN STATUS &lt;&gt; 'DELETED' THEN IFSC_CODE END
+);</code></pre>
+        <table>
+          <thead><tr><th>Row State</th><th>Indexed Tuple in B-Tree</th><th>Can Another Active Copy Exist?</th><th>Can Same Row Be Deleted 10 Times?</th></tr></thead>
+          <tbody>
+            <tr><td><code>PENDING_OTP</code></td><td><code>(42, '100100000002', 'FINC0001001')</code></td><td>No &rarr; <code>ORA-00001</code></td><td>N/A</td></tr>
+            <tr><td><code>ACTIVE</code></td><td><code>(42, '100100000002', 'FINC0001001')</code></td><td>No &rarr; <code>ORA-00001</code></td><td>N/A</td></tr>
+            <tr><td><code>INACTIVE</code></td><td><code>(42, '100100000002', 'FINC0001001')</code></td><td>No &rarr; <code>ORA-00001</code></td><td>N/A</td></tr>
+            <tr><td><code>DELETED</code></td><td><code>(NULL, NULL, NULL)</code> &mdash; <strong>not indexed!</strong></td><td><strong>Yes!</strong> Re-add inserts freely</td><td><strong>Yes!</strong> Unlimited deleted history rows</td></tr>
+          </tbody>
+        </table>
+        <p>
+          <strong>Why all 3 columns need <code>CASE</code>:</strong> If you only wrapped <code>ACCOUNT_NUMBER</code>
+          and left <code>CUSTOMER_ID</code> unwrapped, the tuple would be <code>(42, NULL, NULL)</code> — not all-NULL!
+          Oracle <em>would</em> index it, allowing only one soft-deleted payee per customer forever! Wrapping all three
+          expressions guarantees <code>(NULL, NULL, NULL)</code> when <code>STATUS = 'DELETED'</code>.
+        </p>
+
+        <h3>5.4 Constraint &amp; Index Summary</h3>
+        <ul>
+          <li><code>CHK_BENEF_LIMITS</code>: Prevents negative/zero limits and guarantees <code>COOLING_LIMIT &lt;= DAILY_TRANSFER_LIMIT</code> even if someone updates SQL directly without going through Java.</li>
+          <li><code>IS_VERIFIED NUMBER(1)</code> with <code>CHK_BENEF_VERIFY IN (0, 1)</code>: Oracle-compatible boolean representation (mapped to <code>Integer</code> internally, exposed via <code>isVerified()</code> boolean getter in JPA entity).</li>
+          <li><code>IDX_BENEF_CUST_STATUS</code>: Composite index supporting <code>findByCustomerIdAndStatusNotOrderByCreatedAtDesc</code>; eliminates full table scans as <code>BENEFICIARIES</code> grows to millions of rows.</li>
+          <li><code>IDX_BENEF_AUDIT_BENEF_ID (BENEFICIARY_ID, PERFORMED_AT DESC)</code>: Index-order match avoids an explicit Oracle <code>SORT ORDER BY</code> when rendering the audit timeline modal.</li>
+        </ul>
+      </section>
+
+      <!-- SECTION 6 -->
+      <section id="sec-6" class="doc-section">
+        <div class="sec-header"><span class="sec-num">6</span><h2>Complete REST API Contract Reference (All 9 Endpoints)</h2></div>
+        <p>
+          All routes live under <code>/api/beneficiaries</code> and require <code>Authorization: Bearer &lt;JWT&gt;</code>
+          with <code>ROLE_CUSTOMER</code>. Cross-cutting responses apply globally: <code>401 Unauthorized</code> (missing/expired JWT),
+          <code>403 Forbidden</code> (wrong role), and <code>429 Too Many Requests</code> (OTP cooldown/hourly limit with <code>Retry-After</code> header).
+        </p>
+        <table>
+          <thead><tr><th>Method</th><th>Endpoint</th><th>Purpose</th><th>Success</th><th>Error Codes</th></tr></thead>
+          <tbody>
+            <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/beneficiaries</code></td><td>List all non-deleted payees (newest first)</td><td><code>200</code></td><td><code>401</code></td></tr>
+            <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/beneficiaries/{beneficiaryId}</code></td><td>Get single non-deleted owned payee</td><td><code>200</code></td><td><code>401</code>, <code>404</code></td></tr>
+            <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/beneficiaries</code></td><td>Register payee (<code>PENDING_OTP</code>) &amp; send OTP</td><td><code>201</code></td><td><code>400</code>, <code>401</code>, <code>409</code>, <code>429</code></td></tr>
+            <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/beneficiaries/{beneficiaryId}/confirm</code></td><td>Verify OTP, activate payee, start 24h cooling-off</td><td><code>200</code></td><td><code>400</code>, <code>401</code>, <code>404</code></td></tr>
+            <tr><td><span class="badge badge-put">PUT</span></td><td><code>/api/beneficiaries/{beneficiaryId}</code></td><td>Edit <code>nickname</code> &amp; <code>dailyTransferLimit</code> only</td><td><code>200</code></td><td><code>400</code>, <code>401</code>, <code>404</code></td></tr>
+            <tr><td><span class="badge badge-patch">PATCH</span></td><td><code>/api/beneficiaries/{beneficiaryId}/activate</code></td><td>Re-activate verified <code>INACTIVE</code> payee</td><td><code>200</code></td><td><code>400</code>, <code>401</code>, <code>404</code></td></tr>
+            <tr><td><span class="badge badge-patch">PATCH</span></td><td><code>/api/beneficiaries/{beneficiaryId}/deactivate</code></td><td>Pause <code>ACTIVE</code> payee (keeps history)</td><td><code>200</code></td><td><code>400</code>, <code>401</code>, <code>404</code></td></tr>
+            <tr><td><span class="badge badge-del">DELETE</span></td><td><code>/api/beneficiaries/{beneficiaryId}</code></td><td>Soft-delete (<code>STATUS = 'DELETED'</code>)</td><td><code>204</code></td><td><code>401</code>, <code>404</code></td></tr>
+            <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/beneficiaries/{beneficiaryId}/history</code></td><td>Immutable audit trail (works after delete!)</td><td><code>200</code></td><td><code>401</code>, <code>404</code></td></tr>
+          </tbody>
+        </table>
+
+        <h3>Key JSON Request &amp; Response Payloads</h3>
+        <div class="card-grid">
+          <div>
+            <p><strong>POST <code>/api/beneficiaries</code> Request (<code>EXTERNAL</code>):</strong></p>
+            <pre><code>{
+  "beneficiaryType": "EXTERNAL",
+  "beneficiaryName": "Rohan Verma",
+  "nickname": "Home Rent",
+  "accountNumber": "50100234567890",
+  "confirmAccountNumber": "50100234567890",
+  "ifscCode": "HDFC0001234",
+  "bankName": "HDFC Bank",
+  "dailyTransferLimit": 150000.00
+}</code></pre>
+            <p><strong>POST <code>/{id}/confirm</code> Request:</strong></p>
+            <pre><code>{
+  "otpId": 77,
+  "otpCode": "654321"
+}</code></pre>
+            <p><strong>PUT <code>/{id}</code> Request:</strong></p>
+            <pre><code>{
+  "nickname": "Monthly Rent",
+  "dailyTransferLimit": 40000.00
+}</code></pre>
+          </div>
+          <div>
+            <p><strong><code>BeneficiaryResponse</code> (<code>200</code> / <code>201</code>):</strong></p>
+            <pre><code>{
+  "beneficiaryId": 10,
+  "beneficiaryType": "INTERNAL",
+  "beneficiaryName": "Priya Nair",
+  "nickname": "Sister",
+  "maskedAccountNumber": "XXXXXXXX0002",
+  "ifscCode": "FINC0001001",
+  "bankName": "FinCore Bank",
+  "dailyTransferLimit": 100000.00,
+  "coolingLimit": 50000.00,
+  "effectiveLimitNow": 50000.00,
+  "inCoolingOff": true,
+  "coolingOffEndsAt": "2026-12-26T15:40:00",
+  "status": "ACTIVE",
+  "verified": true,
+  "pendingOtpId": null,
+  "activatedAt": "2026-12-25T15:40:00",
+  "createdAt": "2026-12-25T15:39:12",
+  "updatedAt": "2026-12-25T15:40:00"
+}</code></pre>
+          </div>
+        </div>
+        <div class="card-grid">
+          <div>
+            <p><strong>GET <code>/{id}/history</code> Response (<code>200 OK</code>):</strong></p>
+            <pre><code>[
+  {
+    "auditId": 24,
+    "action": "OTP_CONFIRMED",
+    "oldStatus": "PENDING_OTP",
+    "newStatus": "ACTIVE",
+    "details": "Verified via OTP; 24h cooling-off limit 50000.00 INR",
+    "performedAt": "2026-12-25T15:40:00"
+  }
+]</code></pre>
+          </div>
+          <div>
+            <p><strong><code>ApiErrorResponse</code> (<code>400</code> / <code>404</code> / <code>409</code>):</strong></p>
+            <pre><code>{
+  "timestamp": "2026-12-25T15:41:02",
+  "status": 409,
+  "error": "Conflict",
+  "message": "This beneficiary already exists in your payee list",
+  "path": "/api/beneficiaries",
+  "validationErrors": {}
+}</code></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 7 -->
+      <section id="sec-7" class="doc-section">
+        <div class="sec-header"><span class="sec-num">7</span><h2>Deep Code &amp; Concept Breakdown</h2></div>
+        <div class="card-grid">
+          <div class="info-card blue">
+            <h4>1. Double-Entry Account Confirmation</h4>
+            <p><code>AddBeneficiaryRequest</code> validates each field individually with <code>@Pattern("^[0-9]{9,20}$")</code>, because standard Jakarta Bean Validation annotations inspect single fields. Cross-field equality (<code>!acctNo.equals(confirmAcctNo)</code>) runs at the top of <code>addBeneficiary</code> — failing fast before any DB query or OTP SMS cost is incurred (verified by <code>verifyNoInteractions(beneficiaryRepository, otpService)</code>).</p>
+          </div>
+          <div class="info-card teal">
+            <h4>2. RBI IFSC Regex Breakdown</h4>
+            <p><code>^[A-Z]{4}0[A-Z0-9]{6}$</code> matches India&rsquo;s 11-character IFSC standard: <strong>4 uppercase bank letters</strong> (e.g., <code>HDFC</code>), a <strong>literal zero</strong> reserved for future use (catches users typing capital letter <code>O</code>!), and <strong>6 alphanumeric branch characters</strong> (e.g., <code>001234</code>). Input is trimmed and uppercased before matching.</p>
+          </div>
+          <div class="info-card amber">
+            <h4>3. Blocking Closed &amp; Own Accounts (<code>INTERNAL</code>)</h4>
+            <p>For FinCore-to-FinCore payees, the client <em>cannot</em> spoof bank name or IFSC — the server reads the authoritative <code>BANK_ACCOUNTS</code> row via <code>findByAccountNumber(acctNo)</code>. It rejects missing accounts (with masked account number in message), <code>"CLOSED"</code> accounts, and self-owned accounts (<code>target.getCustomerId().equals(customerId)</code>), preventing circular transfers and fee/limit confusion.</p>
+          </div>
+          <div class="info-card purple">
+            <h4>4. Dynamic <code>effectiveLimitNow</code> Computation</h4>
+            <p>Notice <code>effectiveLimitNow</code> and <code>inCoolingOff</code> are <strong>never stored columns</strong> — they are derived at read time in <code>toResponse()</code>! This removes the need for a brittle midnight cron job to flip cooling-off flags across millions of rows; expiry happens instantaneously at the exact microsecond <code>now &ge; coolingOffEndsAt</code>.</p>
+          </div>
+        </div>
+        <pre><code>// BeneficiaryServiceImpl#toResponse — zero cron jobs required for cooling-off expiry
+boolean inCoolingOff = b.getCoolingOffEndsAt() != null
+        &amp;&amp; LocalDateTime.now().isBefore(b.getCoolingOffEndsAt());
+BigDecimal effectiveLimit = inCoolingOff
+        ? b.getCoolingLimit().min(b.getDailyTransferLimit())
+        : b.getDailyTransferLimit();
+
+// Minimum 4 X's mask — prevents short account numbers from leaking length/prefix
+private String maskAccount(String acct) {
+    if (acct == null || acct.length() &lt;= 4) return "XXXX";
+    return "X".repeat(Math.max(4, acct.length() - 4)) + acct.substring(acct.length() - 4);
+}</code></pre>
+        <div class="card-grid">
+          <div class="info-card green">
+            <h4>5. JPA <code>@Version</code> Optimistic Locking</h4>
+            <p>If two tabs simultaneously click <em>Deactivate</em> and <em>Edit Limit</em> on beneficiary <code>#10</code>, Hibernate appends <code>WHERE BENEFICIARY_ID = 10 AND VERSION = 0</code>. The first commit bumps <code>VERSION</code> to <code>1</code>; the second updates 0 rows and throws <code>ObjectOptimisticLockingFailureException</code> instead of silently clobbering the first update (lost update anomaly).</p>
+          </div>
+          <div class="info-card red">
+            <h4>6. Soft Delete Rationale in Banking</h4>
+            <p>Hard <code>DELETE FROM BENEFICIARIES</code> destroys referential integrity for historical <code>TRANSFERS</code> rows, breaks chargeback/cyber-fraud investigations, and violates banking retention rules (often 7–10 years). Marking <code>STATUS = 'DELETED'</code> + <code>DELETED_AT</code> keeps every FK and audit record intact while hiding the row from active UI lists.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 8 -->
+      <section id="sec-8" class="doc-section">
+        <div class="sec-header"><span class="sec-num">8</span><h2>Security, Edge Cases &amp; Integration with Module 5 (Fund Transfer)</h2></div>
+        <p>A beneficiary module is only as strong as how downstream payment execution enforces it — and how edge cases behave under concurrency or drift.</p>
+
+        <h3>8.1 How Fund Transfer (Transfer Engine) Consumes Module 4</h3>
+        <ol>
+          <li><strong>Ownership &amp; Status Gate:</strong> Load beneficiary strictly by <code>(beneficiaryId, senderCustomerId, status = 'ACTIVE')</code>. Never allow transfers to <code>PENDING_OTP</code>, <code>INACTIVE</code>, or <code>DELETED</code> payees — even if the client submits the raw ID.</li>
+          <li><strong>Fresh <code>effectiveLimitNow</code> Enforcement:</strong> Recompute <code>inCoolingOff</code> and <code>effectiveLimit</code> server-side inside the transfer transaction (never trust a limit sent by React). Sum <em>already-settled + pending</em> debits to this payee for the current banking day, and reject if <code>todayTotal + transferAmount &gt; effectiveLimitNow</code>.</li>
+          <li><strong>Re-Validate Live <code>INTERNAL</code> Account Status:</strong> When transferring internally, Module 4&rsquo;s cached payee status is <strong>not enough</strong>! A target FinCore account could have been <code>ACTIVE</code> when added last month but later placed under <code>TOTAL_FREEZE</code> or <code>CLOSED</code>. The transfer engine must re-read the live <code>BANK_ACCOUNTS</code> row with a lock (pessimistic <code>SELECT ... FOR UPDATE</code> in deterministic account-ID order to prevent deadlocks) before crediting.</li>
+          <li><strong>Double-Entry Immutable Snapshot:</strong> Copy destination <code>accountNumber</code>, <code>ifscCode</code>, and <code>bankName</code> into the transfer/ledger row at execution time (snapshot) so future audit queries still know the exact destination details.</li>
+        </ol>
+
+        <h3>8.2 Race Conditions, Hardening Notes &amp; Subtle Code Observations</h3>
+        <table>
+          <thead><tr><th>Scenario</th><th>What Actually Happens in FinCore</th><th>Production Upgrade Path</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Concurrent Duplicate Inserts</strong></td><td>Two parallel <code>POST /api/beneficiaries</code> both pass <code>existsBy...()</code> returning <code>false</code>. One commits; the second hits Oracle <code>UK_BENEF_CUST_ACCT_ACTIVE</code> (<code>ORA-00001</code>). Spring wraps it as <code>DataIntegrityViolationException</code> &rarr; <code>GlobalExceptionHandler</code> returns HTTP <code>409 Conflict</code> (safe generic message, no SQL leak!).</td><td>Inspect constraint name inside handler if callers need a tailored message distinguishing duplicate payee vs other integrity errors.</td></tr>
+            <tr><td><strong>OTP Binding Check</strong></td><td><code>confirmBeneficiary</code> verifies <code>request.otpId()</code> with <code>customerId</code> &amp; <code>BENEFICIARY_ADD</code> purpose, and allows Resend OTP to issue a newer <code>otpId</code> without mutating the beneficiary row. <em>Trade-off:</em> any unconsumed <code>BENEFICIARY_ADD</code> OTP for that customer can confirm a pending payee (even if sent for another pending payee).</td><td>Store the pending <code>beneficiaryId</code> inside <code>OTP_VERIFICATIONS</code> (or verify <code>b.getOtpId().equals(request.otpId())</code> when updating <code>b.otpId</code> on resend) for strict 1:1 binding.</td></tr>
+            <tr><td><strong><code>@Version</code> Conflict Mapping</strong></td><td>Optimistic locking prevents lost updates, though <code>GlobalExceptionHandler</code> does not yet declare a dedicated <code>ObjectOptimisticLockingFailureException</code> handler (currently falls into catch-all <code>500</code>).</td><td>Map <code>OptimisticLockingFailureException</code> to HTTP <code>409 Conflict</code> with &ldquo;Record changed, please refresh.&rdquo;</td></tr>
+            <tr><td><strong>Stale <code>INTERNAL</code> BankAccount Status</strong></td><td><code>addBeneficiary</code> rejects <code>CLOSED</code> accounts (allows <code>FROZEN</code> accounts so users can still add payees while temporarily frozen), and never auto-updates <code>BENEFICIARIES</code> if target later closes.</td><td>Re-check live <code>BANK_ACCOUNTS.STATUS</code> and freeze type during Fund Transfer execution (source checks <code>DEBIT_FREEZE</code>/<code>TOTAL_FREEZE</code>; target checks <code>TOTAL_FREEZE</code>/<code>CLOSED</code>).</td></tr>
+            <tr><td><strong>Timestamp Consistency</strong></td><td>Java sets <code>LocalDateTime.now()</code> while Oracle defaults use <code>SYSTIMESTAMP</code>. In multi-region containers, JVM timezone drift can skew cooling-off duration.</td><td>Standardize on <code>Instant</code> / <code>OffsetDateTime</code> in UTC (<code>TIMESTAMP WITH TIME ZONE</code>) and inject a <code>Clock</code> bean for deterministic unit tests.</td></tr>
+            <tr><td><strong>Update UI &amp; Audit Note</strong></td><td><code>PUT /api/beneficiaries/{id}</code> is implemented and exported in <code>beneficiaryApi.js</code>, but <code>BeneficiariesPage.jsx</code> does not yet expose an Edit button/modal. Also <code>details</code> in <code>UPDATED</code> audit logs records the new limit, not the old nickname/limit diff.</td><td>Wire Edit Limit modal in React and log before/after diff (e.g., <code>"100000.00 -&gt; 40000.00 INR"</code>).</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- SECTION 9 -->
+      <section id="sec-9" class="doc-section">
+        <div class="sec-header"><span class="sec-num">9</span><h2>Testing Strategy (<code>BeneficiaryServiceImplTest</code> &amp; Postman Matrix)</h2></div>
+        <p>FinCore tests business logic fast with JUnit 5 + Mockito (<code>@ExtendWith(MockitoExtension.class)</code>) without spinning up Spring context or Oracle for unit rules, then validates constraints and HTTP contracts end-to-end against live Oracle 23ai.</p>
+
+        <h3>9.1 Automated Unit Tests in <code>BeneficiaryServiceImplTest.java</code></h3>
+        <table>
+          <thead><tr><th>Test Method</th><th>Setup &amp; Stubs</th><th>Assertions Verified</th></tr></thead>
+          <tbody>
+            <tr><td><code>addBeneficiary_shouldRejectMismatchedAccountNumbers</code></td><td><code>EXTERNAL</code> request with <code>...9012</code> vs <code>...9099</code></td><td>Throws <code>BeneficiaryOperationException</code>; <code>verifyNoInteractions(beneficiaryRepository, otpService)</code> guarantees zero DB/SMS side effects.</td></tr>
+            <tr><td><code>addBeneficiary_shouldRejectOwnInternalAccount</code></td><td>Mock <code>BankAccount</code> owned by <code>customerId = 1L</code>, status <code>ACTIVE</code></td><td>Throws <code>BeneficiaryOperationException</code> blocking self-payee registration.</td></tr>
+            <tr><td><code>addAndConfirmBeneficiary_shouldVerifyOtpAndApplyCoolingOffLimit</code></td><td><code>INTERNAL</code> account of <code>customerId = 2L</code>; duplicate check returns <code>false</code>; OTP ID <code>77L</code>; daily limit &#8377;1,00,000</td><td>After add: <code>PENDING_OTP</code>, <code>pendingOtpId = 77L</code>, <code>bankName = "FinCore Bank"</code>. After confirm: <code>ACTIVE</code>, <code>verified = true</code>, <code>inCoolingOff = true</code>, <code>effectiveLimitNow = 50000.00</code>, and <code>otpService.verifyAndConsumeOtp(...)</code> called with exact args.</td></tr>
+          </tbody>
+        </table>
+        <div class="callout tip">
+          <strong>High-Value Test Additions to Write Next:</strong> (1) <code>EXTERNAL</code> invalid IFSC (e.g., <code>HDFCO001234</code> with letter <code>O</code>) &rarr; <code>400</code>; (2) <code>updateBeneficiary</code> clamping <code>coolingLimit</code> down when <code>newDailyLimit = 25000</code>; (3) <code>activateBeneficiary</code> on <code>PENDING_OTP</code> rejected; (4) Testcontainers/Oracle test proving soft-delete &rarr; re-add succeeds via <code>UK_BENEF_CUST_ACCT_ACTIVE</code> while duplicate active insert throws <code>DataIntegrityViolationException</code>.
+        </div>
+
+        <h3>9.2 Postman / E2E Regression Matrix</h3>
+        <table>
+          <thead><tr><th>#</th><th>Scenario</th><th>Request</th><th>Expected Result</th></tr></thead>
+          <tbody>
+            <tr><td>1</td><td>Happy path internal add</td><td><code>POST /api/beneficiaries</code> (other customer&rsquo;s A/C)</td><td><code>201</code>, masked A/C, <code>PENDING_OTP</code>, <code>pendingOtpId</code> set</td></tr>
+            <tr><td>2</td><td>Invalid IFSC external add</td><td><code>POST /api/beneficiaries</code> (<code>ifscCode: "HDFCO001234"</code>)</td><td><code>400</code> &ldquo;Enter a valid 11-character IFSC code&rdquo;</td></tr>
+            <tr><td>3</td><td>Duplicate active payee</td><td>Repeat #1 before deleting</td><td><code>409 Conflict</code></td></tr>
+            <tr><td>4</td><td>Closed internal target</td><td><code>POST /api/beneficiaries</code> (closed A/C)</td><td><code>400</code> &ldquo;Target FinCore account is closed&rdquo;</td></tr>
+            <tr><td>5</td><td>Activate without OTP</td><td><code>PATCH /{id}/activate</code> while <code>PENDING_OTP</code></td><td><code>400</code> &ldquo;must be OTP-verified before activation&rdquo;</td></tr>
+            <tr><td>6</td><td>OTP confirmation</td><td><code>POST /{id}/confirm</code> with code from inbox</td><td><code>200</code>, <code>ACTIVE</code>, <code>inCoolingOff: true</code>, cap &#8377;50,000</td></tr>
+            <tr><td>7</td><td>Update limit below cooling cap</td><td><code>PUT /{id}</code> (<code>dailyTransferLimit: 25000</code>)</td><td><code>200</code>, both <code>coolingLimit</code> &amp; <code>effectiveLimitNow</code> = <code>25000.00</code></td></tr>
+            <tr><td>8</td><td>IDOR cross-user access</td><td>Customer B calls <code>GET /{custA_id}</code></td><td><code>404 Not Found</code> (no existence leak)</td></tr>
+            <tr><td>9</td><td>Soft delete + history + re-add</td><td><code>DELETE /{id}</code> &rarr; <code>GET /{id}/history</code> &rarr; <code>POST /</code></td><td><code>204</code> &rarr; <code>200</code> (shows <code>DELETED</code>) &rarr; <code>201</code> (new ID!)</td></tr>
+            <tr><td>10</td><td>Resend OTP cooldown</td><td>Two calls to <code>POST /api/otp/beneficiary/send</code> in 5s</td><td>First <code>200</code>, second <code>429</code> with <code>Retry-After</code></td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- SECTION 10 -->
+      <section id="sec-10" class="doc-section">
+        <div class="sec-header"><span class="sec-num">10</span><h2>12 Senior Interview Q&amp;As Grounded in This Implementation</h2></div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Database / Oracle</span>
+          <div class="qa-q">Q1. How do you enforce uniqueness only on non-deleted rows in Oracle when Oracle lacks PostgreSQL&rsquo;s <code>WHERE</code> partial unique index?</div>
+          <div class="qa-a">We use a <strong>function-based unique index</strong> (<code>UK_BENEF_CUST_ACCT_ACTIVE</code>) wrapping all three columns in <code>CASE WHEN STATUS &lt;&gt; 'DELETED' THEN col END</code>. Because Oracle B-tree indexes omit tuples where <em>every</em> indexed expression is <code>NULL</code>, soft-deleted rows evaluate to <code>(NULL, NULL, NULL)</code> and are excluded from uniqueness checks—allowing unlimited soft-deleted history and clean re-addition.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Database / Subtle Trap</span>
+          <div class="qa-q">Q2. What breaks if you only put <code>CASE WHEN STATUS &lt;&gt; 'DELETED'</code> on <code>ACCOUNT_NUMBER</code> and leave <code>CUSTOMER_ID</code> unwrapped?</div>
+          <div class="qa-a">Then a deleted row indexes as <code>(42, NULL, NULL)</code>, which is <em>not</em> all-NULL. Oracle <strong>does</strong> store that entry in the unique B-tree, so the moment customer 42 tries to soft-delete a <em>second</em> beneficiary, Oracle throws <code>ORA-00001</code>! Every column in the composite index must evaluate to <code>NULL</code> for deleted rows.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Concurrency</span>
+          <div class="qa-q">Q3. You already call <code>existsByCustomerIdAndAccountNumberAndIfscCodeAndStatusNot()</code> before saving. Why still create the unique index?</div>
+          <div class="qa-a">Check-then-act in Java has a classic <strong>TOCTOU race condition</strong>. Under two simultaneous requests, both transactions run the <code>SELECT</code> before either commits, both see <code>false</code>, and both proceed to <code>INSERT</code>. Only a database-level unique index enforces atomic exclusion; <code>GlobalExceptionHandler</code> catches the resulting <code>DataIntegrityViolationException</code> and returns <code>409 Conflict</code>.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Security / ATO</span>
+          <div class="qa-q">Q4. Why enforce a 24-hour &#8377;50,000 cooling-off cap when the user already passed JWT auth AND OTP verification?</div>
+          <div class="qa-a">Defense in depth assumes any single control can fail (SIM-swap, phishing proxy, malware reading SMS). Cooling-off adds a <strong>time-bounded blast-radius ceiling</strong>: the customer receives an alert immediately upon payee addition and has 24 hours to notice and freeze their account before a high-value balance can be emptied.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">System Design</span>
+          <div class="qa-q">Q5. How do you expire the 24-hour cooling-off limit without running a scheduled batch job?</div>
+          <div class="qa-a">We store only the immutable <code>COOLING_OFF_ENDS_AT</code> timestamp and compute <code>inCoolingOff</code> and <code>effectiveLimitNow</code> <strong>dynamically at read/transfer time</strong> using <code>LocalDateTime.now().isBefore(coolingOffEndsAt)</code>. Zero cron lag, zero write amplification across millions of idle rows, and exact-second enforcement.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Security / IDOR</span>
+          <div class="qa-q">Q6. Why do <code>findOwned()</code> and <code>getBeneficiaryHistory()</code> return <code>404 Not Found</code> instead of <code>403 Forbidden</code> for another customer&rsquo;s ID?</div>
+          <div class="qa-a">Returning <code>403</code> confirms the resource ID exists in the database (enumeration oracle). Scoping queries by <code>customerId</code> from the verified JWT <code>sub</code> claim and returning identical <code>404</code> responses hides whether an ID belongs to someone else, was deleted, or never existed.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">API Design / Security</span>
+          <div class="qa-q">Q7. Why doesn&rsquo;t <code>PUT /api/beneficiaries/{id}</code> allow changing <code>accountNumber</code> or <code>ifscCode</code>?</div>
+          <div class="qa-a">Mutating destination details on an already-verified <code>ACTIVE</code> payee would let an attacker bypass both OTP verification and the 24-hour cooling-off window. Only benign metadata (<code>nickname</code>) and <code>dailyTransferLimit</code> are editable—and lowering the limit also clamps <code>coolingLimit</code> to satisfy <code>CHK_BENEF_LIMITS</code>.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Concurrency / JPA</span>
+          <div class="qa-q">Q8. Why put <code>@Version</code> on <code>BENEFICIARIES</code> if there is no balance column on this table?</div>
+          <div class="qa-a">Status and limit columns are security-sensitive. Without optimistic locking, concurrent requests (e.g., tab A deactivates a compromised payee while tab B raises its limit) can suffer a <strong>lost update</strong>. With <code>@Version</code>, Hibernate checks <code>VERSION = ?</code> in the <code>UPDATE</code> predicate and rejects stale writes.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Data Modeling</span>
+          <div class="qa-q">Q9. Why does <code>getBeneficiaryHistory()</code> deliberately avoid <code>findOwned()</code>?</div>
+          <div class="qa-a"><code>findOwned()</code> filters out <code>STATUS = 'DELETED'</code>. For audit compliance and customer dispute support, you <em>must</em> be able to inspect a beneficiary&rsquo;s full history (including the <code>DELETED</code> event) after removal—so history uses <code>findById().filter(customerId matches)</code> while normal CRUD keeps soft-deleted rows hidden.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Domain Validation</span>
+          <div class="qa-q">Q10. Why do you trust <code>BANK_ACCOUNTS</code> for <code>INTERNAL</code> payees instead of validating the client&rsquo;s IFSC/bank name?</div>
+          <div class="qa-a">For internal FinCore accounts, our database is the single source of truth. Deriving <code>ifscCode</code> and setting <code>bankName = "FinCore Bank"</code> from the authoritative row prevents spoofed branch data, guarantees the account exists and is not <code>CLOSED</code>, and lets us block self-owned accounts.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Transactions / Resilience</span>
+          <div class="qa-q">Q11. What happens in <code>addBeneficiary()</code> if the OTP service hits the 30-second cooldown limit (<code>429</code>)?</div>
+          <div class="qa-a">Because <code>addBeneficiary()</code> is <code>@Transactional</code>, throwing <code>OtpRateLimitException</code> rolls back the entire transaction—neither a stranded <code>PENDING_OTP</code> row nor a fake <code>CREATED</code> audit row is committed. Even better, in FinCore we call <code>sendBeneficiaryOtp</code> before <code>beneficiaryRepository.save(b)</code> and inside the same transaction.</div>
+        </div>
+
+        <div class="qa-item">
+          <span class="qa-tag">Microservices / Scale</span>
+          <div class="qa-q">Q12. How would this module evolve at 100&times; scale or when extracting a Fund Transfer microservice?</div>
+          <div class="qa-a">Three upgrades: (1) Replace direct <code>BankAccountRepository</code> joins with an internal API or replicated read model so Beneficiary stays decoupled; (2) Publish outbound OTP/alert events via a <strong>Transactional Outbox + Kafka</strong> instead of in-process <code>@Async</code> so JVM crashes never drop OTPs; (3) In Fund Transfer, re-check live account freeze status and enforce daily payee totals using atomic ledger queries or Redis+DB reconciliation, plus switch <code>LocalDateTime</code> to UTC <code>Instant</code>.</div>
+        </div>
+      </section>
+
+      <nav class="page-nav">
+        <a href="module-03-bank-accounts-kyc-freeze.html">&larr; Module 03: Bank Accounts &amp; Freeze Engine</a>
+        <a href="index.html">Back to Hub</a>
+        <a href="module-05-otp-notification-service.html">Module 05: OTP &amp; Real-Time Notifications &rarr;</a>
+      </nav>
+    </main>
+  </div>
+</body>
+</html>
